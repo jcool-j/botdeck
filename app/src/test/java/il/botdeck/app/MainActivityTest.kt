@@ -35,6 +35,7 @@ internal class OfflineApp : BotDeckApp() {
         })
     }
     val accesses = AtomicInteger()
+    var protectChat = false
     val downloads = AtomicInteger()
     val sentBodies = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
     val uploads = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -64,7 +65,7 @@ internal class OfflineApp : BotDeckApp() {
                     accesses.incrementAndGet()
                     if (JSONObject(body.toString("UTF-8")).optLong("chat_id") == -100L)
                         """{"ok":true,"result":{"id":-100,"type":"supergroup","is_forum":true}}"""
-                    else """{"ok":true,"result":{"id":22,"type":"private"}}"""
+                    else """{"ok":true,"result":{"id":22,"type":"private","has_protected_content":$protectChat}}"""
                 }
                 "getChatMember" -> """{"ok":true,"result":{"status":"member"}}"""
                 "getFile" -> {
