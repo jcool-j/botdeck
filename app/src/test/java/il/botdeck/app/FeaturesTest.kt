@@ -201,14 +201,30 @@ class FeaturesTest {
     @Test
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     @Config(qualifiers = "en-rUS-w390dp-h790dp-mdpi")
-    fun renderSyntheticConversation() = runScreen({ bot ->
+    fun renderSyntheticConversation() = renderExample(false)
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "en-rUS-w390dp-h790dp-night-mdpi")
+    fun renderSyntheticConversationDark() = renderExample(true)
+
+    private fun renderExample(night: Boolean) = runScreen({ bot ->
         for ((i, text) in listOf("בוקר טוב, מתי נפגשים?", "בשעה עשר ליד הכניסה הראשית",
-            "אפשר לשלוח גם את התוכנית להיום?", "כן, הנה המסמך", "תודה רבה! נתראה בקרוב").withIndex()) {
+            "אפשר לשלוח גם את התוכנית להיום?", "כן, כבר שולחים", "מצאתי את התוכנית!", "מצוין, נתראה בקרוב").withIndex()) {
             val message = JSONObject("""{"message_id":${i+1},"date":1733400000,"from":{"id":6,"first_name":"דנה"},
                 "chat":{"id":22,"type":"private","first_name":"דנה לוי"}}""").put("text", text)
             if (i == 2) message.put("reply_to_message", JSONObject().put("message_id", 2))
-            if (i == 3) message.put("document", JSONObject("""{"file_id":"fixture","file_name":"תוכנית.pdf","mime_type":"application/pdf"}"""))
+            message.put("date", 1733400000 + i * 60)
+            if (i == 4) message.put("document", JSONObject("""{"file_id":"fixture","file_name":"תוכנית.pdf","mime_type":"application/pdf"}"""))
             app.updates.saveMessage(bot, message, outgoing = i % 2 == 1)
+        }
+        val rows = listOf("יובל כהן" to "תודה על העזרה!", "קהילת השכונה" to "ההרשמה נפתחה",
+            "מיכל" to "אשמח לקבל פרטים נוספים", "צוות ההפקה" to "הפגישה נקבעה ליום רביעי",
+            "עומר" to "מעולה, תודה", "עדכונים" to "לוח הפעילויות החדש כבר כאן")
+        for ((i, row) in rows.withIndex()) {
+            val chat = JSONObject().put("id", 30 + i).put("first_name", row.first).put("type", "private")
+            app.updates.saveMessage(bot, JSONObject().put("message_id", i + 1).put("chat", chat)
+                .put("date", 1733399700 - i * 1080).put("text", row.second))
         }
     }, {
         fun capture(name: String) {
@@ -224,10 +240,10 @@ class FeaturesTest {
             }
         }
         click("Fixture")
-        capture("list")
+        if (!night) capture("list")
         click("דנה לוי")
         await { views().filterIsInstance<EditText>().single().isEnabled }
-        capture("chat")
+        capture(if (night) "night" else "chat")
         assertEquals(0, app.downloads.get())
     })
 
@@ -305,6 +321,35 @@ class FeaturesTest {
             assertTrue((label("הודעה שמורה").parent as View).isActivated)
         })
     }
+
+    @Test fun replyDoesNotCrossTopicOrChatAndStaleQuoteCannotResolve() = runScreen({ bot ->
+        val chat = JSONObject("""{"id":-100,"type":"supergroup","title":"פורום","is_forum":true}""")
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":13,"text":"המקור","message_thread_id":10,"is_topic_message":true}""")
+            .put("chat", chat))
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":22,"text":"תגובה לדוגמה","message_thread_id":20,
+            "is_topic_message":true,"reply_to_message":{"message_id":13}}""").put("chat", chat))
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":13,"text":"אחר","chat":{"id":22,"type":"private","first_name":"שיחה"}}"""))
+    }, {
+        click("Fixture")
+        click("פורום")
+        await { views().filterIsInstance<EditText>().single().isEnabled }
+        views().first { it.contentDescription?.startsWith("מעבר להודעת המקור") == true }.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(ShadowToast.getTextOfLatestToast().toString().contains("אינה שמורה"))
+        val original = label("תגובה לדוגמה").parent as ReplyCell
+        drag(original, 70, 0)
+        await { views().any { it.contentDescription == "בטל תשובה או עריכה" } }
+        click("בחירת נושא")
+        choose("נושא ‎#10")
+        choose("מעבר נושא")
+        assertTrue(label("המקור").isShown)
+        assertFalse(views().any { it.contentDescription == "בטל תשובה או עריכה" })
+        views().first { it.contentDescription == "חזרה" }.performClick()
+        click("שיחה")
+        assertTrue(label("אחר").isShown)
+        assertFalse(views().any { it.contentDescription == "בטל תשובה או עריכה" })
+        assertEquals(0, app.sends.get())
+    })
 
     @Test fun selectedTopicFiltersMessagesAndRoutesTheSend() = runScreen({ bot ->
         for ((id, name) in listOf(10 to "צוות", 20 to "פניות")) {

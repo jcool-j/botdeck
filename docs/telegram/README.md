@@ -41,3 +41,13 @@ BotDeck is independent. No Telegram logo, launcher, account or protocol code is 
   The full views depend on Telegram account controllers, TLRPC models, image
   loading and native rendering. Importing these would add a second client.
   BotDeck retains Bot API permissions, explicit downloads and local search.
+* ReplyCell.kt ports the gesture decisions from ChatActivity.java
+  processTouchEvent (lines 5170–5279), adapted to a Hebrew rightward drag
+  in ScrollView with child cancellation, 0.4 cm tracking distance, horizontal
+  dominance of 3:1, 80 dp clamp, 50 dp threshold, haptic feedback and rebound.
+  ChatMessageCell.checkReplyTouchEvent and didPressReplyMessage informed the
+  preview hit area. The lookup is local to the active bot, chat and topic.
+  The [Bot API ReplyParameters](https://core.telegram.org/bots/api#replyparameters)
+  implementation in Composer.kt uses the exact selected text, UTF-16 offset,
+  and clipped formatting entities from the received message or caption.
+  It does not retain a second copy of the replied-to message or download history.
