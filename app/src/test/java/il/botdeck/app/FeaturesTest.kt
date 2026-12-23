@@ -233,10 +233,11 @@ class FeaturesTest {
             val bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
             view.draw(android.graphics.Canvas(bitmap))
             assertTrue(bitmap.width > 250)
-            val bytes = java.io.ByteArrayOutputStream()
-            bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, bytes)
-            java.util.Base64.getEncoder().encodeToString(bytes.toByteArray()).chunked(3000).forEachIndexed { i, part ->
-                println("BOTDECK_RENDER_${name}_${i}_$part")
+            val bar = bitmap.getPixel(bitmap.width / 2, 2)
+            assertEquals(night, android.graphics.Color.red(bar) < 128)
+            val output = java.io.File("build/reports/botdeck").apply { mkdirs() }
+            java.io.File(output, "$name.jpg").outputStream().use {
+                assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, it))
             }
         }
         click("Fixture")

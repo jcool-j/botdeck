@@ -51,3 +51,15 @@ BotDeck is independent. No Telegram logo, launcher, account or protocol code is 
   implementation in Composer.kt uses the exact selected text, UTF-16 offset,
   and clipped formatting entities from the received message or caption.
   It does not retain a second copy of the replied-to message or download history.
+
+## Offline previews
+
+These are Robolectric API 34 native renders of the activity content at 390 × 790 mdpi,
+using an English device configuration. Fixture is the synthetic bot name.
+Run `gradle testDebugUnitTest` to regenerate the JPEGs under
+`app/build/reports/botdeck/`. The screenshots do not include system bars,
+keyboard, external activities or any real account data.
+
+| רשימת צ׳אטים | שיחה ביום | שיחה בלילה |
+| --- | --- | --- |
+| ![רשימת צ׳אטים בעברית](list.jpg) | ![שיחה וציטוט במצב יום](chat.jpg) | ![שיחה וציטוט במצב לילה](night.jpg) |
