@@ -215,6 +215,22 @@ class PollingTest {
         assertEquals(0, restored.historyDays(7))
     }
 
+    @Test fun searchIsScopedToVisibleChatsAndCurrentBot() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        val chats = listOf(JSONObject().put("id", 22).put("title", "שָׁלוֹם"))
+        store.saveChats(7, chats)
+        store.saveChats(77, chats)
+        fun rows(text: String) = listOf(JSONObject().put("id", 10).put("text", text))
+        store.saveMessages(7, 22, rows("כִּתּוּב"))
+        store.saveMessages(77, 22, rows("פרטי"))
+        assertNull(store.search(bot, "שלום").single().messageId)
+        assertEquals(10L, store.search(bot, "כתּוב").single().messageId)
+        assertTrue(store.search(bot, "פרטי").isEmpty())
+        store.hideChat(bot, 22)
+        assertTrue(store.search(bot, "כתוב").isEmpty())
+    }
+
     @Test fun handlerFailureDiscardsStagedEdits() {
         val store = openStore()
         val bot = store.saveBot(me, "7:fixture")
