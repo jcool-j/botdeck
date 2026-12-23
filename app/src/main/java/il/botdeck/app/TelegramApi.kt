@@ -87,6 +87,32 @@ internal class TelegramApi(
         } as? JSONObject ?: invalid()
     }
 
+    fun download(media: JSONObject, output: java.io.OutputStream) {
+        checkDownloadSize(media.optLong("size"))
+        val file = callObj("getFile", JSONObject().put("file_id", media.getString("file_id")))
+        val size = file.optLong("file_size", media.optLong("size"))
+        checkDownloadSize(size)
+        val path = file.optString("file_path")
+        if (path.split('/').any { it == "." || it == ".." || !it.matches(Regex("[A-Za-z0-9_.-]+")) })
+            throw ApiException("נתיב הקובץ אינו תקין")
+        try {
+            val conn = open(URL("https://api.telegram.org/file/bot$token/$path"))
+            try {
+                conn.instanceFollowRedirects = false
+                conn.useCaches = false
+                conn.connectTimeout = 15000
+                conn.readTimeout = 30000
+                if (conn.responseCode != 200) throw ApiException("הקובץ אינו זמין להורדה")
+                checkDownloadSize(conn.contentLengthLong)
+                conn.inputStream.use { copyDownload(it, output, if (size > 0) size else conn.contentLengthLong) }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: IOException) {
+            throw ApiException("ההורדה נקטעה. אפשר לנסות שוב.")
+        }
+    }
+
     private fun parse(conn: HttpURLConnection): Any {
         val code = conn.responseCode
         val success = code in 200..299

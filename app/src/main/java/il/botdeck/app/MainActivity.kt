@@ -640,6 +640,15 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             bubble.addView(tv(m.optString("text"), if (service) 13f else 16f).apply {
                 maxWidth = width; textDirection = View.TEXT_DIRECTION_FIRST_STRONG
             }, bubbleText())
+            m.optJSONObject("media")?.let { media ->
+                val photo = media.optBoolean("photo")
+                val label = if (photo) "פתיחת תמונה" else "פתיחת מסמך"
+                bubble.addView(btn(label, false) {
+                    if (photo) openMedia(bot, chat, m, media)
+                    else menu("להוריד ולפתוח את המסמך ביישום חיצוני? היישום יקבל גישה לקובץ.",
+                        listOf("הורדה ופתיחה" to { openMedia(bot, chat, m, media) }))
+                }.apply { contentDescription = "$label · ${m.optString("from")} · ${fmtDate(sec)}" })
+            }
             if (!service) bubble.addView(tv(msgClock(sec) + if (out) "  ✓" else "", 11f, MUTED).apply {
                 textDirection = View.TEXT_DIRECTION_LTR
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -671,6 +680,55 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
         }
     }
+    private fun openMedia(bot: JSONObject, chat: JSONObject, message: JSONObject, media: JSONObject) {
+        val owner = draft
+        val photo = media.optBoolean("photo")
+        val botId = bot.getLong("id")
+        val chatId = chat.getLong("id")
+        fun available() = store.isCurrent(bot) && store.messages(botId, chatId).any {
+            it.optLong("id") == message.optLong("id") &&
+                it.optJSONObject("media")?.optString("file_id") == media.optString("file_id")
+        }
+        bgTask {
+            if (!available()) throw ApiException("הקובץ כבר אינו זמין בהיסטוריה המקומית")
+            val file = app.mediaCache.fetch(botId, api(bot), media)
+            val bitmap = if (photo) try {
+                val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeFile(file.path, options)
+                if (options.outWidth <= 0 || options.outHeight <= 0) throw ApiException("תמונה לא תקינה")
+                options.inJustDecodeBounds = false
+                while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize.coerceAtLeast(1) > 1600)
+                    options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
+                android.graphics.BitmapFactory.decodeFile(file.path, options) ?: throw ApiException("לא ניתן לפתוח את התמונה")
+            } finally { file.delete() } else null
+            if (!available()) { file.delete(); return@bgTask null }
+            val handler = Handler(Looper.getMainLooper())
+            if (!photo) handler.postDelayed({ file.delete() }, MEDIA_TTL)
+            post {
+                if (owner !== draft || !store.isCurrent(bot)) { file.delete(); return@post }
+                if (bitmap != null) {
+                    val view = ImageView(this).apply {
+                        adjustViewBounds = true
+                        contentDescription = message.optString("text")
+                        setImageBitmap(bitmap)
+                    }
+                    val dialog = AlertDialog.Builder(this).setView(view).setPositiveButton("סגירה", null).create()
+                    dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                    dialog.show()
+                } else try {
+                    val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.incoming", file)
+                    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, media.getString("mime"))
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    startActivity(Intent.createChooser(intent, "פתיחת מסמך"))
+                } catch (_: Exception) {
+                    file.delete()
+                    toast("לא נמצא יישום מתאים לפתיחת המסמך")
+                }
+            }
+            null
+        }
+    }
+
     private fun showChat(bot: JSONObject, chat: JSONObject, keepScroll: Boolean = false,
                          localOnly: Boolean = false, focusId: Long? = null) {
         val sameChat = currentBot?.optLong("id") == bot.optLong("id") && currentChat?.optLong("id") == chat.optLong("id")
@@ -1237,6 +1295,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         items.add("נקה היסטוריה מקומית" to {
             menu("לנקות את ההיסטוריה במכשיר?", listOf("כן, נקה" to {
                 store.saveMessages(bot.optLong("id"), cid, emptyList())
+                app.mediaCache.clean(bot.optLong("id"))
                 if (currentChat == null) showChats(bot) else {
                     draft.reply = null
                     draft.edit = null
@@ -1522,6 +1581,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             (if (days == current) "$label · נבחר" else label) to {
                 fun save() = bgTask {
                     store.setHistoryDays(bot, days)
+                    app.mediaCache.clean(bot.getLong("id"))
                     post { if (currentBot === bot && currentChat == null) showChats(bot) }
                     "מדיניות השמירה עודכנה"
                 }
@@ -1585,6 +1645,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                         accessByChat.keys.removeAll { it.first == id }
                         if (currentBot == null || currentBot?.optLong("id") == id) showBots()
                     }
+                    app.mediaCache.clean(id)
                     wallpapers.clearBot(id)
                     null
                 } }))

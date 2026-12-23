@@ -150,6 +150,7 @@ internal class BotUpdates(
             .put("text", describeMessage(msg))
             .put("raw_text", msg.optString("text"))
             .put("reply_to", msg.optJSONObject("reply_to_message")?.optLong("message_id") ?: 0)
+        if (!rec.optBoolean("outgoing")) incomingMedia(msg)?.let { rec.put("media", it) }
         val idx = msgs.indexOfFirst { it.optLong("id") == rec.optLong("id") && it.optLong("id") != 0L }
         if (idx >= 0) {
             if (msgs[idx].optBoolean("outgoing")) rec.put("outgoing", true)

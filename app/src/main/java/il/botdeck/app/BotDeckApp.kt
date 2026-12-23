@@ -10,14 +10,16 @@ internal open class BotDeckApp : Application() {
     internal open fun client(token: String) = TelegramApi(token)
 
     private val ui = Handler(Looper.getMainLooper())
+    internal val mediaCache by lazy { MediaCache(java.io.File(cacheDir, "incoming")) }
     private val cleanup = object : Runnable {
         override fun run() {
             kotlin.concurrent.thread(name = "BotDeck local cleanup") {
+                mediaCache.clean()
                 try { store.pruneExpired() } catch (_: Exception) {
                     ui.post { listener?.onNotice("ניקוי ההיסטוריה המקומית נכשל") }
                 }
             }
-            ui.postDelayed(this, 60 * 60 * 1000L)
+            ui.postDelayed(this, MEDIA_TTL)
         }
     }
 
