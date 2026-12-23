@@ -235,7 +235,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 LocalSearchView(state.getLong("message").takeIf { state.containsKey("message") })
             }
             showChat(restoreBot, restoreChat, threadId = savedInstanceState?.getLong("active_thread") ?: 0,
-                fromSearch = search)
+                fromSearch = search, resumeAt = retained?.reading?.takeIf { previous === draft })
         }
         else if (restoreBot != null) showChats(restoreBot) else showBots()
         if (savedInstanceState?.getBoolean("wallpaper_gallery_open") == true) pendingWallpaper = activeWallpaperChat()
@@ -246,7 +246,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     override fun onRetainNonConfigurationInstance(): Any? {
         val bot = currentBot ?: return null
         captureList()
-        return RetainedScreen(bot.getString("credential_revision"), listPosition, draft.takeIf { currentChat != null })
+        val active = draft.takeIf { currentChat != null }
+        return RetainedScreen(bot.getString("credential_revision"), listPosition, active,
+            if (active != null) root?.let(::readingPosition) else null)
     }
 
     @Suppress("DEPRECATION")
@@ -800,12 +802,19 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
     private fun msgClock(sec: Long): String = if (sec <= 0) "" else SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(sec * 1000))
+    private fun readingPosition(content: LinearLayout): ReadingPosition? {
+        val scroll = content.parent as? ScrollView ?: return null
+        if (scroll.height <= 0) return null
+        val remaining = content.height - scroll.height - scroll.scrollY
+        // Preserve an explicit search hit even when close to the last message.
+        if (remaining <= 0 || (localSearchView?.messageId == null && remaining <= dp(72))) {
+            return ReadingPosition.BOTTOM
+        }
+        return ReadingPosition.capture(content)
+    }
+
     private fun restoreChatPosition(bot: JSONObject, chat: JSONObject) {
-        val before = root?.parent as? ScrollView
-        val y = before?.scrollY ?: 0
-        val reading = before != null && (root?.height ?: 0) - before.height - y > dp(72)
-        // A composer change should not replay the jump to the original search result.
-        showChat(bot, chat, resumeScrollAt = if (reading) y else Int.MAX_VALUE)
+        showChat(bot, chat, resumeAt = root?.let(::readingPosition))
     }
 
     private fun startReply(bot: JSONObject, chat: JSONObject, message: JSONObject) {
@@ -848,12 +857,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private fun renderMessages(bot: JSONObject, chat: JSONObject, content: LinearLayout,
-                               scrollToEnd: Boolean, resumeScrollAt: Int? = null) {
+                               scrollToEnd: Boolean, resumeAt: ReadingPosition? = null) {
         val focusId = localSearchView?.messageId
         var match: View? = null
         val scroll = content.parent as ScrollView
-        val previousY = scroll.scrollY
-        val nearEnd = content.height - scroll.height - previousY <= dp(72)
+        val position = resumeAt ?: if (!scrollToEnd) readingPosition(content) else null
         content.removeAllViews()
         val msgs = store.messages(bot.optLong("id"), chat.optLong("id"))
             .filter { it.optLong("thread") == draft.threadId }
@@ -988,18 +996,20 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             content.addView(bubble)
         }
         scroll.post {
+            if (root !== content) return@post
             val target = match
-            if (resumeScrollAt != null) {
-                scroll.scrollTo(0, resumeScrollAt.coerceAtMost(content.height))
-            } else if (target != null && scrollToEnd) {
+            if (position != null) {
+                scroll.scrollTo(0, position.resolve(content))
+            } else if (target != null) {
                 scroll.scrollTo(0, (target.top - dp(16)).coerceAtLeast(0))
                 target.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
             } else {
-                if (focusId != null && target == null && scrollToEnd) toast("ההודעה כבר אינה שמורה במכשיר")
-                scroll.scrollTo(0, if (scrollToEnd || (focusId == null && nearEnd)) content.height else previousY)
+                if (focusId != null && scrollToEnd) toast("ההודעה כבר אינה שמורה במכשיר")
+                scroll.scrollTo(0, content.height)
             }
         }
     }
+
     private fun openMedia(bot: JSONObject, chat: JSONObject, message: JSONObject, media: JSONObject) {
         val owner = draft
         val photo = media.optBoolean("photo")
@@ -1056,7 +1066,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     private fun showChat(bot: JSONObject, chat: JSONObject, keepScroll: Boolean = false,
                          threadId: Long = 0, fromSearch: LocalSearchView? = null,
-                         resumeScrollAt: Int? = null) {
+                         resumeAt: ReadingPosition? = null) {
         val sameChat = currentBot?.optLong("id") == bot.optLong("id") && currentChat?.optLong("id") == chat.optLong("id")
         if (keepScroll && sameChat) { root?.let { renderMessages(bot, chat, it, false) }; return }
         if (!sameChat) {
@@ -1075,7 +1085,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 "פעולות צ'אט" to { chatActions(bot, chat) }), isChat = true,
             subtitle = chatKindLabel(chat), avatarId = chat.optLong("id"), onIdentity = { chatInfo(bot, chat) })
         refreshChatWallpaper(wallpaperChat(bot, chat))
-        renderMessages(bot, chat, content, true, resumeScrollAt)
+        renderMessages(bot, chat, content, true, resumeAt)
         // compose bar appended to outer layout
         val outer = content.parent.parent.parent as LinearLayout
         if (chat.isForum()) {
@@ -1530,7 +1540,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 }
             }
             val canEdit = m.optBoolean("outgoing") && m.optString("raw_text").isNotEmpty() && access.canSend(SendKind.TEXT)
-            if (canEdit) items.add("עריכה" to { draft.edit = m; draft.editText = m.optString("raw_text"); draft.reply = null; showChat(bot, chat) })
+            if (canEdit) items.add("עריכה" to { draft.edit = m; draft.editText = m.optString("raw_text"); draft.reply = null; restoreChatPosition(bot, chat) })
             if (access.allows(ChatOp.PIN) && !m.optBoolean("service")) {
                 items.add("הצמד" to { bgTask {
                     requireOp(bot, chat, ChatOp.PIN); api(bot).callBool("pinChatMessage", params()); "הוצמד"

@@ -12,6 +12,8 @@ import android.widget.ScrollView
 /** Direct rows carry stable Long IDs. Ignore headers and date separators. */
 internal data class ReadingPosition(val id: Long?, val offset: Int, val fallbackY: Int) {
     companion object {
+        val BOTTOM = ReadingPosition(null, 0, Int.MAX_VALUE)
+
         fun capture(content: LinearLayout, keepStart: Boolean = false): ReadingPosition? {
             val scroll = content.parent as? ScrollView ?: return null
             if (scroll.height <= 0) return null
@@ -28,7 +30,7 @@ internal data class ReadingPosition(val id: Long?, val offset: Int, val fallback
     }
 
     fun resolve(content: LinearLayout): Int {
-        val row = id?.let { content.findViewWithTag<View>(it) } ?: return fallbackY
+        val row = id?.let { content.findViewWithTag<View>(it) } ?: return fallbackY.coerceAtMost(content.height)
         // A wrapped row can become much shorter after a rotation.
         return (row.top - offset.coerceAtLeast(1 - row.height)).coerceAtLeast(0)
     }

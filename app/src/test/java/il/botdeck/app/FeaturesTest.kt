@@ -322,6 +322,52 @@ class FeaturesTest {
         assertEquals(0, scroll().scrollY)
     })
 
+    @Test @Config(qualifiers = "en-rUS-w360dp-h520dp")
+    fun readingPositionSurvivesRemovalAboveRotationAndAnEdit() = runScreen(::conversation, { controller ->
+        openConversation()
+        fun scroll() = views().filterIsInstance<ScrollView>().single()
+        fun row() = label("הודעה 8 לדוגמה").parent as View
+        fun checkAnchor() {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+            assertEquals(-5, row().top - scroll().scrollY)
+        }
+        scroll().scrollTo(0, row().top + 5)
+        val bot = app.store.bots().single()
+        val before = row().top
+        app.store.deleteMessage(bot, 22, 2)
+        activity.onChanged(7, 22, false)
+        checkAnchor()
+        assertTrue(row().top < before)
+        controller.recreate()
+        activity = controller.get()
+        checkAnchor()
+        (label("הודעה 9 לדוגמה").parent as ReplyCell).performLongClick()
+        await { dialog()?.isShowing == true }
+        choose("עריכה")
+        checkAnchor()
+        assertTrue(label("עריכת הודעה").isShown)
+        views().first { it.contentDescription == "בטל תשובה או עריכה" }.performClick()
+        checkAnchor()
+        assertEquals(0, app.sends.get())
+    })
+
+    @Test @Config(qualifiers = "en-rUS-w360dp-h520dp")
+    fun bottomTracksNewMessagesButNotWhileReadingEarlierOnes() = runScreen(::conversation, {
+        openConversation()
+        fun scroll() = views().filterIsInstance<ScrollView>().single()
+        fun append(id: Int) {
+            val bot = app.store.bots().single()
+            app.updates.saveMessage(bot, JSONObject("""{"message_id":$id,"text":"תוספת $id",
+                "chat":{"id":22,"type":"private","first_name":"שיחה"}}"""))
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        }
+        append(26)
+        assertEquals(scroll().getChildAt(0).height - scroll().height, scroll().scrollY)
+        scroll().scrollTo(0, 70)
+        append(27)
+        assertEquals(70, scroll().scrollY)
+    })
+
     private fun searchFor(query: String) {
         click("Fixture")
         click("חיפוש במכשיר")
