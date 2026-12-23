@@ -1478,8 +1478,26 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     // ---------- bot management ----------
+    private fun historyMenu(bot: JSONObject) {
+        val current = store.historyDays(bot.getLong("id"))
+        menu("שמירת הודעות במכשיר · עד 500 לצ׳אט", listOf(0, 7, 30).map { days ->
+            val label = if (days == 0) "ללא הגבלת זמן" else "$days ימים"
+            (if (days == current) "$label · נבחר" else label) to {
+                fun save() = bgTask {
+                    store.setHistoryDays(bot, days)
+                    post { if (currentBot === bot && currentChat == null) showChats(bot) }
+                    "מדיניות השמירה עודכנה"
+                }
+                if (days == 0) save()
+                else menu("למחוק מהמכשיר הודעות ישנות מ־$days ימים של הבוט הזה, גם בצ׳אטים מוסתרים? הפעולה אינה משנה דבר בטלגרם ולא ניתן לבטל אותה.",
+                    listOf("אישור וניקוי מקומי" to { save() }))
+            }
+        })
+    }
+
     private fun botActions(bot: JSONObject) {
         menu("ניהול @${bot.optString("username")}", listOf(
+            "שמירת היסטוריה מקומית" to { historyMenu(bot) },
             "ℹ️ מידע על הבוט" to { bgTask {
                 val me = api(bot).callObj("getMe")
                 post { AlertDialog.Builder(this).setTitle("הבוט")

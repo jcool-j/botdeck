@@ -10,6 +10,22 @@ internal open class BotDeckApp : Application() {
     internal open fun client(token: String) = TelegramApi(token)
 
     private val ui = Handler(Looper.getMainLooper())
+    private val cleanup = object : Runnable {
+        override fun run() {
+            kotlin.concurrent.thread(name = "BotDeck local cleanup") {
+                try { store.pruneExpired() } catch (_: Exception) {
+                    ui.post { listener?.onNotice("ניקוי ההיסטוריה המקומית נכשל") }
+                }
+            }
+            ui.postDelayed(this, 60 * 60 * 1000L)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        ui.post(cleanup)
+    }
+
     internal val updates by lazy {
         BotUpdates(store, ::client,
             { botId, chatId, role -> ui.post { listener?.onChanged(botId, chatId, role) } },

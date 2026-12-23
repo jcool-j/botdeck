@@ -98,9 +98,57 @@ class Store internal constructor(
     @Synchronized fun chats(botId: Long): MutableList<JSONObject> = readList("chats_$botId")
     @Synchronized fun saveChats(botId: Long, list: List<JSONObject>) = writeList("chats_$botId", list)
 
-    @Synchronized fun messages(botId: Long, chatId: Long): MutableList<JSONObject> = readList("msgs_${botId}_$chatId")
+    fun historyDays(botId: Long) = prefs.getInt("history_$botId", 0)
+
+    private fun retained(list: List<JSONObject>, days: Int): List<JSONObject> {
+        val bounded = list.takeLast(500)
+        if (days == 0) return bounded
+        val now = clock().wall / 1000
+        val cutoff = now - days * 86400L
+        return bounded.filter { message ->
+            // Legacy synthetic events can have no Telegram date. Start their age at opt-in.
+            val date = message.optLong("date").takeIf { it > 0 }
+                ?: message.optLong("saved_at").takeIf { it > 0 }
+                ?: now.also { message.put("saved_at", it) }
+            date > cutoff
+        }
+    }
+
+    @Synchronized fun messages(botId: Long, chatId: Long): MutableList<JSONObject> =
+        retained(readList("msgs_${botId}_$chatId"), historyDays(botId)).toMutableList()
     @Synchronized fun saveMessages(botId: Long, chatId: Long, list: List<JSONObject>) =
-        writeList("msgs_${botId}_$chatId", list.takeLast(500))
+        writeList("msgs_${botId}_$chatId", retained(list, historyDays(botId)))
+
+    @Synchronized fun setHistoryDays(bot: JSONObject, days: Int) {
+        require(days == 0 || days == 7 || days == 30)
+        check(isCurrent(bot))
+        pruneHistory(bot.getLong("id"), days)
+    }
+
+    @Synchronized fun pruneExpired() {
+        readList("bots").forEach { bot ->
+            val id = bot.getLong("id")
+            val days = historyDays(id)
+            if (days > 0) pruneHistory(id, days)
+        }
+    }
+
+    private fun pruneHistory(id: Long, days: Int) {
+        val edit = prefs.edit().putInt("history_$id", days)
+        // Include hidden chats. Never touch other bots, join requests or the polling cursor.
+        prefs.all.forEach { (key, raw) ->
+            if (key.startsWith("msgs_${id}_") && raw is String) {
+                val array = JSONArray(raw)
+                val messages = List(array.length()) { array.getJSONObject(it) }
+                val oldDays = historyDays(id)
+                val kept = retained(retained(messages, oldDays), days)
+                if (kept.isEmpty()) edit.remove(key)
+                else if (kept.size != messages.size || days != historyDays(id))
+                    edit.putString(key, JSONArray(kept).toString())
+            }
+        }
+        if (!edit.commit()) throw ApiException("שמירת מדיניות ההיסטוריה נכשלה")
+    }
 
     @Synchronized fun joinRequests(botId: Long, chatId: Long): List<JSONObject> = readList("joins_${botId}_$chatId")
     @Synchronized fun addJoinRequest(bot: JSONObject, chatId: Long, request: JSONObject) {
@@ -176,7 +224,7 @@ class Store internal constructor(
     }
 
     @Synchronized fun removeBot(botId: Long) {
-        val editor = clearCursor(botId).putString("bots", JSONArray(readList("bots").filter { it.optLong("id") != botId }).toString())
+        val editor = clearCursor(botId).remove("history_$botId").putString("bots", JSONArray(readList("bots").filter { it.optLong("id") != botId }).toString())
         prefs.all.keys.filter { it == "chats_$botId" ||
             it.startsWith("msgs_${botId}_") || it.startsWith("joins_${botId}_") }.forEach { editor.remove(it) }
         check(editor.commit()) { "לא ניתן להסיר את הבוט" }

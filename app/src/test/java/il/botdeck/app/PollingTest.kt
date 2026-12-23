@@ -191,6 +191,30 @@ class PollingTest {
         assertEquals(listOf(100L, 101L), acknowledged)
     }
 
+    @Test fun retentionSurvivesRestartAndIsLimitedToTheChosenBot() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        store.saveBot(JSONObject().put("id", 77), "77:fixture")
+        val rows = listOf(5, 14, 40).map { days -> JSONObject().put("date", (now.wall - days * day) / 1000) }
+        store.saveMessages(7, 22, rows)
+        store.saveMessages(77, 22, rows)
+        store.recordUpdate(bot, 47) {}
+        store.setHistoryDays(bot, 30)
+        assertEquals(2, store.messages(7, 22).size)
+        val restored = openStore()
+        assertEquals(30, restored.historyDays(7))
+        restored.setHistoryDays(bot, 7)
+        assertEquals(1, restored.messages(7, 22).size)
+        assertEquals(48L, restored.nextOffset(bot))
+        now = PollTime(now.wall + 3 * day, now.elapsed + 3 * day)
+        restored.pruneExpired()
+        assertFalse(prefs.contains("msgs_7_22"))
+        assertEquals(3, restored.messages(77, 22).size)
+        assertEquals(0, restored.historyDays(77))
+        restored.removeBot(7)
+        assertEquals(0, restored.historyDays(7))
+    }
+
     @Test fun handlerFailureDiscardsStagedEdits() {
         val store = openStore()
         val bot = store.saveBot(me, "7:fixture")
