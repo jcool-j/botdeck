@@ -181,7 +181,7 @@ internal class BotUpdates(
             "photo" to "🖼 תמונה", "document" to "📎 קובץ: ${m.optJSONObject("document")?.optString("file_name")}",
             "video" to "🎬 וידאו", "voice" to "🎤 הודעה קולית", "audio" to "🎵 אודיו",
             "sticker" to "🏷 מדבקה ${m.optJSONObject("sticker")?.optString("emoji")}",
-            "animation" to "🎞 GIF", "video_note" to "⭕ וידאו עגול",
+            "animation" to "🎞 הנפשה", "video_note" to "⭕ וידאו עגול",
             "location" to "📍 מיקום", "contact" to "👤 איש קשר: ${m.optJSONObject("contact")?.optString("first_name")}",
             "poll" to "📊 סקר: ${m.optJSONObject("poll")?.optString("question")}",
             "dice" to "🎲 ${m.optJSONObject("dice")?.optString("emoji")} יצא ${m.optJSONObject("dice")?.optInt("value")}",

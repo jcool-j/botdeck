@@ -2,7 +2,7 @@ package il.botdeck.app
 
 internal enum class Connection(val label: String) {
     CONNECTING("מתחבר…"), ONLINE("מחובר"), NETWORK("אין חיבור · מנסה שוב"),
-    RATE_LIMIT("המתנה לפי בקשת טלגרם"), WEBHOOK("Webhook פעיל · משיכה מושהית"),
+    RATE_LIMIT("המתנה לפי בקשת טלגרם"), WEBHOOK("שרת עדכונים פעיל · המשיכה מושהית"),
     CONFLICT("חיבור אחר מושך עדכונים"), TOKEN("הטוקן נדחה · נדרש חיבור מחדש"),
     STORAGE("שמירת העדכון נכשלה · מנסה שוב")
 }

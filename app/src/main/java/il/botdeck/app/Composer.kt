@@ -39,8 +39,8 @@ internal fun inlineRows(lines: String): JSONArray {
         if (label.isBlank()) throw ApiException("חסר טקסט לכפתור")
         val target = line.substringAfter('|', "").trim()
         val button = JSONObject().put("text", label)
-        if (target.isEmpty() || target.startsWith("callback:")) {
-            val data = if (target.isEmpty()) label else target.removePrefix("callback:")
+        if (target.isEmpty() || target.startsWith("callback:") || target.startsWith("נתונים:")) {
+            val data = if (target.isEmpty()) label else target.substringAfter(':')
             if (data.toByteArray().size !in 1..64) throw ApiException("נתוני כפתור חייבים להכיל 1 עד 64 בתים")
             button.put("callback_data", data)
         } else {

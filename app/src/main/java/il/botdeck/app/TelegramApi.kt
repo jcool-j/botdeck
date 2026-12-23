@@ -10,6 +10,18 @@ import java.util.UUID
 
 class ApiException(msg: String, val code: Int? = null, val retryAfter: Int? = null) : Exception(msg)
 
+// Keep raw protocol details for internal classification only.
+internal fun ApiException.displayMessage(): String = when (code) {
+    null -> message ?: "יש לבדוק את הפרטים"
+    400 -> if (message.orEmpty().contains("quote", true)) "הציטוט אינו תואם למקור. יש לבחור אותו מחדש"
+        else "טלגרם דחתה את הבקשה. יש לבדוק את הפרטים ואת עיצוב ההודעה"
+    401, 404 -> "הטוקן או היעד אינם זמינים"
+    403 -> "אין לבוט הרשאה לבצע את הפעולה"
+    409 -> pollFailure(this, 0).label
+    429 -> retryAfter?.let { "יש להמתין $it שניות לפני ניסיון נוסף" } ?: "נשלחו בקשות רבות מדי. יש להמתין"
+    else -> "הפעולה בטלגרם נכשלה (קוד $code)"
+}
+
 internal class TelegramApi(
     private val token: String,
     private val open: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }
@@ -78,7 +90,7 @@ internal class TelegramApi(
                     val count = data.read(buffer)
                     if (count < 0) break
                     total += count
-                    if (total > maxBytes) throw ApiException("הקובץ גדול מהמותר (${maxBytes / 1048576} MB)")
+                    if (total > maxBytes) throw ApiException("הקובץ גדול מהמותר (${maxBytes / 1048576} מגה־בייט)")
                     out.write(buffer, 0, count)
                 }
                 if (total == 0) throw ApiException("הקובץ ריק")
