@@ -1,0 +1,43 @@
+# Telegram Android UI in BotDeck
+
+[Telegram source listing](https://telegram.org/apps#source-code) links DrKLO/Telegram,
+now [TelegramMessenger/Telegram-Android, pinned here to 13.4.6, 4a0740dc](https://github.com/TelegramMessenger/Telegram-Android/tree/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main).
+Paths below are relative to TMessagesProj/src/main at that revision.
+
+Copyright Nikolai Kudashov, 2013-2018 and Telegram Android contributors.
+Telegram for Android is licensed under GNU GPL v2 or later (see the source listing,
+headers including ui/ActionBar/BackDrawable.java and the [upstream license](LICENSE)).
+BotDeck uses the later-version option under [GNU GPL v3](../../LICENSE).
+Changes made for BotDeck on 2026-12-23. No warranty. Preserve notices, licenses
+and changes. When distributing an APK, provide the complete corresponding
+source for that exact build, including scripts and input assets, under GPLv3
+section 6 (for downloads, offer equivalent source access alongside the binary).
+BotDeck is independent. No Telegram logo, launcher, account or protocol code is included.
+
+## Source map
+
+* Every path in [SHA256SUMS](SHA256SUMS) is under res/. Vectors and density
+  assets are original bytes with tg_ prepended under app/src/main/res.
+  raw/default_pattern.svg is included here and rendered as drawable-nodpi/tg_pattern.png.
+  Run python3 docs/telegram/import.py from the repository root with Inkscape to
+  reproduce. Builds require neither the network import nor Inkscape.
+* Java sources below are in java/org/telegram/ui/. TelegramDrawables.kt
+  ports ActionBar/MessageDrawable.generatePath (full text shape and tail,
+  mirrored for incoming, reduced corners for neighbors, outline for local hits),
+  ActionBar/BackDrawable.draw (zero rotation reflected for Hebrew), and
+  Components/AvatarDrawable.getColorIndex with ActionBar/ThemeColors gradients.
+  BotDeck uses local initials, no remote profile downloads.
+* MainActivity.kt adapts the light defaults of ActionBar/ThemeColors.java and
+  night values of assets/darkblue.attheme, increasing secondary text contrast.
+  ActionBar/Theme.createDefaultWallpaper informed the layered mask over
+  [existing palettes](../wallpaper-sources.md). Static gradients replace native
+  animation and blur. Photos remain local and do not receive the pattern.
+* Independent Android View layouts follow ActionBar/ActionBar.getCurrentActionBarHeight,
+  Cells/DialogCell (70 dp minimum, 52 dp avatar, inset divider), DialogsActivity
+  (compose button), Cells/ChatMessageCell, Components/ChatActivityEnterView,
+  ActionBar/BottomSheet, ActionBar/ActionBarMenuItem and Cells/TextSettingsCell.
+  Motion uses Components/CubicBezierInterpolator.EASE_OUT_QUINT. Heights grow
+  with fonts. Android handles keyboard, picker, sharing and document viewer UI.
+  The full views depend on Telegram account controllers, TLRPC models, image
+  loading and native rendering. Importing these would add a second client.
+  BotDeck retains Bot API permissions, explicit downloads and local search.
