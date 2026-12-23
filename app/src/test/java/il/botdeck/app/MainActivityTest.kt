@@ -35,6 +35,7 @@ internal class OfflineApp : BotDeckApp() {
         })
     }
     val accesses = AtomicInteger()
+    val adminLoads = AtomicInteger()
     var protectChat = false
     val downloads = AtomicInteger()
     val sentBodies = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
@@ -67,6 +68,12 @@ internal class OfflineApp : BotDeckApp() {
                         """{"ok":true,"result":{"id":-100,"type":"supergroup","is_forum":true}}"""
                     else """{"ok":true,"result":{"id":22,"type":"private","has_protected_content":$protectChat}}"""
                 }
+                "getChatAdministrators" -> {
+                    adminLoads.incrementAndGet()
+                    check(JSONObject(body.toString("UTF-8")).getLong("chat_id") == -100L)
+                    """{"ok":true,"result":[{"status":"administrator","user":{"id":80,"first_name":"מנהל","username":"TeamAdmin"}},
+                        {"status":"administrator","is_anonymous":true,"user":{"id":81,"first_name":"מוסתר"}}]}"""
+                }
                 "getChatMember" -> """{"ok":true,"result":{"status":"member"}}"""
                 "getFile" -> {
                     downloads.incrementAndGet()
@@ -77,7 +84,7 @@ internal class OfflineApp : BotDeckApp() {
                     uploads.add(body.toString("UTF-8"))
                     """{"ok":true,"result":{"message_id":6,"chat":{"id":22},"photo":[]}}"""
                 }
-                "sendMessage" -> {
+                "sendMessage", "editMessageText" -> {
                     val params = JSONObject(body.toString("UTF-8"))
                     sentBodies.add(params)
                     sends.incrementAndGet()

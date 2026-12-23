@@ -39,7 +39,10 @@ internal open class BotDeckApp : Application() {
         ui.post {
             owner.sending = false
             if (!sent) return@post
-            if (edit == null && owner.text == text) owner.text = ""
+            if (edit == null && owner.text == text) {
+                owner.text = ""
+                owner.mentions = emptyList()
+            }
             if (owner.edit === edit && owner.editText == text) owner.edit = null
             if (owner.reply === reply) owner.reply = null
             listener?.onSent(owner)

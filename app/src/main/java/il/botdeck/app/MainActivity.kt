@@ -370,7 +370,16 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             .apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
         setOnClickListener { onClick() }
     }
-    private fun input(hint: String, multi: Boolean = false, type: Int = InputType.TYPE_CLASS_TEXT) = EditText(this).apply {
+    private class ComposerField(context: android.content.Context) : EditText(context) {
+        var cursorChanged: (() -> Unit)? = null
+        override fun onSelectionChanged(start: Int, end: Int) {
+            super.onSelectionChanged(start, end)
+            cursorChanged?.invoke()
+        }
+    }
+
+    private fun input(hint: String, multi: Boolean = false, type: Int = InputType.TYPE_CLASS_TEXT,
+                      field: EditText = EditText(this)) = field.apply {
         this.hint = hint; textSize = 16f; background = bg(BG, 14)
         minHeight = dp(48)
         layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -1176,7 +1185,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             setPadding(dp(6), dp(5), dp(6), dp(6))
             gravity = Gravity.BOTTOM
         }
-        val textIn = input("כתוב הודעה…", multi = true).apply {
+        val field = ComposerField(this)
+        val textIn = input("כתוב הודעה…", multi = true, field = field).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             minLines = 1; maxLines = 5; minimumHeight = dp(48)
             background = bg(color("#FFFFFF", "#212D3B"), 24)
@@ -1186,15 +1196,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val edit = owner.edit
             setText(if (edit == null) owner.text else owner.editText)
             setSelection(length())
-            addTextChangedListener(object : android.text.TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                override fun afterTextChanged(value: android.text.Editable?) {
-                    if (edit == null) owner.text = value.toString() else owner.editText = value.toString()
-                }
-            })
         }
         activeInput = textIn
+        val mentions = mentionPanel(bot, chat, field, outer)
         val attach = iconButton("attach", "צרף או בחר אפשרות שליחה", INK, SURFACE) {
             withAccess(bot, chat) { attachMenu(bot, chat, textIn, it) }
         }
@@ -1210,6 +1214,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val canText = access.canSend(SendKind.TEXT)
             val anySend = SendKind.entries.any { it !in setOf(SendKind.REACTION, SendKind.VIDEO_NOTE) && access.canSend(it) }
             textIn.isEnabled = canText
+            mentions(access.supportsMentions())
             textIn.visibility = if (canText) View.VISIBLE else View.GONE
             send.visibility = if (canText) View.VISIBLE else View.GONE
             attach.visibility = if (anySend && draft.edit == null) View.VISIBLE else View.GONE
@@ -1228,6 +1233,170 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         loadComposerAccess(bot, chat)
     }
 
+    private class MentionColor(color: Int) : android.text.style.ForegroundColorSpan(color), android.text.NoCopySpan
+
+    // Telegram Android's MentionsContainerView pattern: suggestions follow the cursor above the input.
+    private fun mentionPanel(bot: JSONObject, chat: JSONObject, field: ComposerField,
+                             outer: LinearLayout): (Boolean) -> Unit {
+        val owner = draft
+        val editing = owner.edit != null
+        val section = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(SURFACE)
+            visibility = View.GONE
+        }
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val note = tv("רשימה חלקית", 13f, MUTED)
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val list = ScrollView(this).apply { addView(rows) }
+        section.addView(header)
+        outer.addView(section)
+        var enabled = false
+        var generation = 0
+        var local: List<MentionTarget>? = null
+        var admins: List<MentionTarget>? = null
+        var loading = false
+        var loadingAdmins = false
+        var dismissed: MentionQuery? = null
+        fun active() = enabled && activeInput === field && owner === draft && !isDestroyed && !isFinishing
+        fun query() = if (active() && field.selectionStart == field.selectionEnd)
+            mentionQuery(field.text, field.selectionStart) else null
+        fun links() = if (editing) owner.editMentions else owner.mentions
+        fun saveLinks(values: List<MentionLink>) {
+            if (editing) owner.editMentions = values else owner.mentions = values
+        }
+        fun paintLinks() {
+            val text = field.text
+            text.getSpans(0, text.length, MentionColor::class.java).forEach { text.removeSpan(it) }
+            for (link in links()) if (link.end <= text.length) {
+                text.setSpan(MentionColor(TEAL), link.start, link.end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        fun reset() {
+            generation++
+            local = null
+            admins = null
+            loading = false
+            loadingAdmins = false
+            rows.removeAllViews()
+            section.removeView(list)
+            section.visibility = View.GONE
+        }
+        fun choose(target: MentionTarget, expected: MentionQuery) {
+            if (query() != expected || !store.isCurrent(bot)) return
+            val value = target.insertion
+            val text = field.text
+            val space = if (expected.end == text.length || !text[expected.end].isWhitespace()) " " else ""
+            text.replace(expected.start, expected.end, value + space)
+            if (target.username == null && text.toString().startsWith(value, expected.start)) {
+                saveLinks(links() + MentionLink(target.id, expected.start, value))
+                paintLinks()
+            }
+            field.setSelection((expected.start + value.length + 1).coerceAtMost(text.length))
+            field.requestFocus()
+            reset()
+        }
+        lateinit var refresh: Runnable
+        val adminButton = btn("מנהלים", false) {
+            if (!active() || loadingAdmins || admins != null || query() == null) return@btn
+            val request = generation
+            loadingAdmins = true
+            field.post(refresh)
+            thread {
+                val result = try {
+                    if (!store.isCurrent(bot) || !accessNow(bot, chat).supportsMentions()) null
+                    else administratorMentions(api(bot).callArr("getChatAdministrators",
+                        JSONObject().put("chat_id", owner.chatId)))
+                } catch (_: Exception) { null }
+                post {
+                    if (!active() || request != generation || !store.isCurrent(bot)) return@post
+                    loadingAdmins = false
+                    admins = result
+                    if (result == null) toast("לא ניתן לטעון את מנהלי הקבוצה")
+                    refresh.run()
+                }
+            }
+        }.apply { contentDescription = "טעינת מנהלי הקבוצה מטלגרם" }
+        header.addView(note, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(adminButton)
+        header.addView(iconButton("close", "סגירת הצעות לתיוג", MUTED) {
+            dismissed = query()
+            reset()
+        })
+        refresh = Runnable {
+            val token = query()
+            if (token == null || token == dismissed) {
+                if (section.visibility == View.VISIBLE) reset()
+                return@Runnable
+            }
+            dismissed = null
+            if (list.parent == null) section.addView(list, LinearLayout.LayoutParams(-1, dp(96)))
+            section.visibility = View.VISIBLE
+            if (local == null && !loading) {
+                val request = generation
+                loading = true
+                thread {
+                    val data = try {
+                        val id = bot.getLong("id")
+                        localMentions(store.messages(id, owner.chatId), id, owner.threadId)
+                    } catch (_: Exception) { emptyList() }
+                    post {
+                        if (!active() || request != generation || !store.isCurrent(bot)) return@post
+                        loading = false
+                        local = data
+                        refresh.run()
+                    }
+                }
+            }
+            adminButton.isEnabled = !loadingAdmins && admins == null
+            adminButton.text = when {
+                loadingAdmins -> "בטעינה…"
+                admins != null -> "מנהלים נטענו"
+                else -> "מנהלים"
+            }
+            val matches = (admins.orEmpty() + local.orEmpty()).asSequence().distinctBy { it.id }
+                .filter { it.matches(token.key) }.take(20).toList()
+            note.text = if (loading) "חיפוש מקומי…" else "רשימה חלקית"
+            rows.removeAllViews()
+            for (target in matches) {
+                val identity = target.username?.let { "@$it" } ?: "מזהה ‎${target.id}"
+                rows.addView(tv("${target.name}  ·  $identity", 16f).apply {
+                    minimumHeight = dp(48)
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    background = touch(SURFACE, 0)
+                    setPaddingRelative(dp(14), dp(4), dp(14), dp(4))
+                    contentDescription = "תיוג ${target.name} · $identity"
+                    setOnClickListener { choose(target, token) }
+                })
+            }
+            if (matches.isEmpty() && !loading) rows.addView(tv("אין התאמות ברשימה החלקית", 14f, MUTED))
+            list.scrollTo(0, 0)
+        }
+        field.cursorChanged = {
+            field.removeCallbacks(refresh)
+            if (enabled) field.post(refresh)
+        }
+        paintLinks()
+        field.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                if (activeInput !== field || owner !== draft) return
+                saveLinks(links().mapNotNull { it.changed(start, before, count) })
+            }
+            override fun afterTextChanged(value: android.text.Editable?) {
+                if (activeInput !== field || owner !== draft) return
+                if (editing) owner.editText = value.toString() else owner.text = value.toString()
+                paintLinks()
+                dismissed = null
+                field.cursorChanged?.invoke()
+            }
+        })
+        return { allowed ->
+            enabled = allowed
+            if (allowed) field.cursorChanged?.invoke() else reset()
+        }
+    }
+
     private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null) {
         val text = textIn.text.toString()
         if (text.isBlank() && extra == null) return
@@ -1238,7 +1407,19 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val params = if (edit == null) owner.parameters() else JSONObject()
             .put("chat_id", owner.chatId).put("message_id", edit.getLong("id"))
         params.put("text", text)
-        owner.parseMode?.let { params.put("parse_mode", it) }
+        val links = if (edit == null) owner.mentions else owner.editMentions
+        if (links.isNotEmpty()) {
+            if (owner.parseMode != null) {
+                menu("תיוג לפי שם דורש עיצוב רגיל. לעבור לעיצוב רגיל לפני השליחה?",
+                    listOf("מעבר לעיצוב רגיל" to { owner.parseMode = null }))
+                return
+            }
+            if (links.any { !text.startsWith(it.label, it.start) }) {
+                toast("הטקסט השתנה. יש לבחור שוב את התיוג")
+                return
+            }
+            params.put("entities", JSONArray(links.sortedBy { it.start }.map { it.entity() }))
+        } else owner.parseMode?.let { params.put("parse_mode", it) }
         extra?.keys()?.forEach { params.put(it, extra.opt(it)) }
         owner.sending = true
         bgTask {
@@ -1586,7 +1767,13 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 }
             }
             val canEdit = m.optBoolean("outgoing") && m.optString("raw_text").isNotEmpty() && access.canSend(SendKind.TEXT)
-            if (canEdit) items.add("עריכה" to { draft.edit = m; draft.editText = m.optString("raw_text"); draft.reply = null; restoreChatPosition(bot, chat) })
+            if (canEdit) items.add("עריכה" to {
+                draft.edit = m
+                draft.editText = m.optString("raw_text")
+                draft.editMentions = mentionLinks(draft.editText, m.optJSONArray("mention_links"))
+                draft.reply = null
+                restoreChatPosition(bot, chat)
+            })
             if (access.allows(ChatOp.PIN) && !m.optBoolean("service")) {
                 items.add("הצמד" to { bgTask {
                     requireOp(bot, chat, ChatOp.PIN); api(bot).callBool("pinChatMessage", params()); "הוצמד"

@@ -61,6 +61,13 @@ BotDeck is independent. No Telegram logo, launcher, account or protocol code is 
   return to a reply and to reach the bottom. Both actions use local messages only.
   See the [Hebrew navigation review](../navigation-review-he.md).
 
+* Manual mentions follow [ChatActivity's cursor-driven completion](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java#L2203-L2205)
+  with the existing Telegram close icon. The local implementation replaces the account adapter
+  with scoped message senders and an explicit [admin request](https://core.telegram.org/bots/api#getchatadministrators).
+  A selection inserts a handle or a [user link](https://core.telegram.org/bots/api#formatting-options)
+  using [UTF-16 entity offsets](https://core.telegram.org/bots/api#messageentity).
+  Draft links stay in memory. Sent messages store only link ranges and IDs for subsequent editing.
+
 ## Offline previews
 
 These are Robolectric API 34 native renders of the activity content at 390 × 790 mdpi,

@@ -8,6 +8,8 @@ import java.net.URI
 internal class Composer(val revision: String, val chatId: Long, val threadId: Long = 0) {
     var text = ""
     var reply: JSONObject? = null
+    var mentions = emptyList<MentionLink>()
+    var editMentions = emptyList<MentionLink>()
     var editText = ""
     var edit: JSONObject? = null
     var parseMode: String? = null

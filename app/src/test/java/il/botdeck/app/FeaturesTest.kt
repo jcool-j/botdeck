@@ -433,6 +433,107 @@ class FeaturesTest {
         }
     })
 
+    private fun mentionForum(bot: JSONObject) {
+        fun save(id: Int, topic: Int, sender: JSONObject, text: String, outgoing: Boolean = false) {
+            app.updates.saveMessage(bot, JSONObject("""{"chat":{"id":-100,"type":"supergroup","title":"פורום","is_forum":true},
+                "is_topic_message":true}""").put("message_thread_id", topic).put("message_id", id)
+                .put("from", sender).put("text", text), outgoing = outgoing)
+        }
+        save(10, 10, JSONObject("""{"id":40,"first_name":"נושא נפרד"}"""), "ראשון")
+        save(20, 20, JSONObject("""{"id":45,"first_name":"יובל","username":"YuvalExample"}"""), "שני")
+        save(21, 20, JSONObject("""{"id":46,"first_name":"דָנָה"}"""), "שלישי")
+        save(22, 20, JSONObject("""{"id":7,"first_name":"Fixture","is_bot":true}"""), "לעריכה", true)
+    }
+
+    private fun openMentionForum() {
+        click("Fixture")
+        click("פורום")
+        await { views().filterIsInstance<EditText>().single().isEnabled }
+    }
+
+    private fun typeQuery(text: String) {
+        views().filterIsInstance<EditText>().single().apply { setText(text); setSelection(length()) }
+    }
+
+    private fun hasOption(prefix: String) = views().any { it.contentDescription?.startsWith("תיוג $prefix") == true }
+
+    @Test @Config(qualifiers = "en-rUS-w360dp-h620dp")
+    fun hebrewMentionIsScopedAndSurvivesRecreationWithUtf16Position() = runScreen({ bot ->
+        mentionForum(bot)
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":31,"chat":{"id":-101,"type":"supergroup","title":"אחר"},
+            "from":{"id":97,"first_name":"צ׳אט נפרד"},"text":"אחר"}"""))
+        val second = app.store.saveBot(JSONObject("""{"id":8,"first_name":"משני"}"""), "8:fixture")
+        app.updates.saveMessage(second, JSONObject("""{"message_id":41,"message_thread_id":20,"is_topic_message":true,
+            "chat":{"id":-100,"type":"supergroup","title":"פורום"},"from":{"id":98,"first_name":"בוט נפרד"},"text":"אחר"}"""))
+    }, { controller ->
+        try {
+            openMentionForum()
+            typeQuery("@")
+            await { hasOption("יובל") }
+            for (excluded in listOf("נושא נפרד", "צ׳אט נפרד", "בוט נפרד", "Fixture")) assertFalse(hasOption(excluded))
+            assertEquals(0, app.adminLoads.get())
+            typeQuery("@דנה")
+            await { hasOption("דָנָה") && !hasOption("יובל") }
+            click("דָנָה")
+            val field = views().filterIsInstance<EditText>().single()
+            field.text.insert(0, "🎈 ")
+            assertEquals("🎈 דָנָה ", field.text.toString())
+            assertEquals(0, app.sends.get())
+            controller.recreate()
+            activity = controller.get()
+            await { views().filterIsInstance<EditText>().single().isEnabled }
+            app.releaseSend.countDown()
+            views().first { it.contentDescription == "שלח" }.performClick()
+            await { app.sentBodies.isNotEmpty() }
+            val body = app.sentBodies.single()
+            assertEquals(20, body.getInt("message_thread_id"))
+            assertFalse(body.has("parse_mode"))
+            val link = body.getJSONArray("entities").getJSONObject(0)
+            assertEquals(3, link.getInt("offset"))
+            assertEquals("דָנָה".length, link.getInt("length"))
+            assertEquals("tg://user?id=46", link.getString("url"))
+        } finally { app.store.removeBot(8) }
+    })
+
+    @Test fun administratorsRequireExplicitTapAndSelectionInEditDoesNotOverwriteDraft() =
+        runScreen(::mentionForum, {
+            openMentionForum()
+            typeQuery("טיוטה")
+            (label("לעריכה").parent as ReplyCell).performLongClick()
+            await { dialog()?.isShowing == true }
+            choose("עריכה")
+            typeQuery("@")
+            await { hasOption("יובל") }
+            assertEquals(0, app.adminLoads.get())
+            click("מנהלים")
+            await { hasOption("מנהל") }
+            assertFalse(hasOption("מוסתר"))
+            typeQuery("@team")
+            await { hasOption("מנהל") && !hasOption("יובל") }
+            click("מנהל  ·")
+            assertEquals("@TeamAdmin ", views().filterIsInstance<EditText>().single().text.toString())
+            assertEquals(1, app.adminLoads.get())
+            assertTrue(app.sentBodies.isEmpty())
+            views().first { it.contentDescription == "בטל תשובה או עריכה" }.performClick()
+            assertEquals("טיוטה", views().filterIsInstance<EditText>().single().text.toString())
+        })
+
+    @Test fun editingInsideALabelRevokesMentionBeforeSavingEdit() = runScreen(::mentionForum, {
+        openMentionForum()
+        (label("לעריכה").parent as ReplyCell).performLongClick()
+        await { dialog()?.isShowing == true }
+        choose("עריכה")
+        typeQuery("@דנה")
+        await { hasOption("דָנָה") }
+        click("דָנָה")
+        views().filterIsInstance<EditText>().single().text.delete(0, 1)
+        app.releaseSend.countDown()
+        views().first { it.contentDescription == "שמור עריכה" }.performClick()
+        await { app.sentBodies.isNotEmpty() }
+        assertEquals(22, app.sentBodies.single().getInt("message_id"))
+        assertFalse(app.sentBodies.single().has("entities"))
+    })
+
     private fun searchFor(query: String) {
         click("Fixture")
         click("חיפוש במכשיר")

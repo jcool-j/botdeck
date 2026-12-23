@@ -153,6 +153,17 @@ internal class BotUpdates(
             .put("raw_text", msg.optString("text"))
             .put("reply_to", msg.optJSONObject("reply_to_message")?.optLong("message_id") ?: 0)
         rec.replySource(msg)
+        if (rec.optBoolean("outgoing")) {
+            // Retain only ranges and IDs for editing, never the full user object from an entity.
+            val links = mentionLinks(rec.optString("raw_text"), msg.optJSONArray("entities"))
+            if (links.isNotEmpty()) rec.put("mention_links", JSONArray(links.map { it.entity() }))
+        } else if (chat.optString("type") in setOf("group", "supergroup")) {
+            val sender = msg.optJSONObject("from")
+            if (msg.has("sender_chat") || sender?.optBoolean("is_bot") == true) rec.put("non_user_sender", true)
+            else if (!rec.optBoolean("protected") && !rec.optBoolean("service")) {
+                sender?.optString("username")?.takeIf { it.isNotBlank() }?.let { rec.put("from_username", it) }
+            }
+        }
         if (threadId > 0) {
             rec.put("thread", threadId)
             val name = msg.optJSONObject("forum_topic_created")?.optString("name")
