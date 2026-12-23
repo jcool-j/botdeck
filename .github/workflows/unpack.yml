@@ -7,7 +7,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
-  actions: write
 jobs:
   unpack:
     runs-on: ubuntu-latest
@@ -28,20 +27,15 @@ jobs:
               fi
             done
           fi
-          rm -f botdeck-app.zip .github/workflows/unpack.yml
+          rm -f botdeck-app.zip
           cp -a /tmp/unpacked/. .
-          rm -f botdeck-app.zip .github/workflows/unpack.yml
+          rm -f botdeck-app.zip
+          if [ -f .github/workflows/build.yml ]; then
+            cp .github/workflows/build.yml build-workflow.txt
+            rm -f .github/workflows/build.yml
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -m "Unpack BotDeck source"
           git push
-      - name: Trigger build workflow
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for i in $(seq 1 12); do
-            if gh workflow run build.yml --ref main; then exit 0; fi
-            sleep 10
-          done
-          echo "build.yml could not be dispatched; it will run on the next push"
