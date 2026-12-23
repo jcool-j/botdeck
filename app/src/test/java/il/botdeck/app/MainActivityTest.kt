@@ -1,6 +1,9 @@
 package il.botdeck.app
 
+import android.app.Activity
 import android.app.AlertDialog
+import android.content.Intent
+import android.net.Uri
 import android.content.Context
 import android.os.Looper
 import android.text.InputType
@@ -31,6 +34,7 @@ internal class OfflineApp : BotDeckApp() {
             override fun decrypt(botId: Long, box: String) = "7:fixture"
         })
     }
+    val uploads = java.util.concurrent.CopyOnWriteArrayList<String>()
     val polls = AtomicInteger()
     val sends = AtomicInteger()
     val sending = CountDownLatch(1)
@@ -44,7 +48,8 @@ internal class OfflineApp : BotDeckApp() {
             override fun usingProxy() = false
             override fun disconnect() = Unit
             override fun getResponseCode() = 200
-            override fun getOutputStream() = ByteArrayOutputStream()
+            private val body = ByteArrayOutputStream()
+            override fun getOutputStream() = body
             override fun getInputStream() = when (target.path.substringAfterLast('/')) {
                 "getUpdates" -> {
                     polls.incrementAndGet()
@@ -53,6 +58,10 @@ internal class OfflineApp : BotDeckApp() {
                     """{"ok":true,"result":[{"update_id":15,"message":{"message_id":9,"chat":{"id":22},"text":"late"}}]}"""
                 }
                 "getChat" -> """{"ok":true,"result":{"id":22,"type":"private"}}"""
+                "sendPhoto" -> {
+                    uploads.add(body.toString("UTF-8"))
+                    """{"ok":true,"result":{"message_id":6,"chat":{"id":22},"photo":[]}}"""
+                }
                 "sendMessage" -> {
                     sends.incrementAndGet()
                     sending.countDown()
@@ -140,6 +149,81 @@ class MainActivityTest {
             controller.pause().stop().destroy()
         }
     }
+
+    private fun exercisePicker(scenario: String) {
+        val app = RuntimeEnvironment.getApplication() as OfflineApp
+        fun addBot(id: Long, title: String, token: String) {
+            app.store.saveBot(JSONObject().put("id", id).put("first_name", title), token)
+            app.store.saveChats(id, listOf(
+                JSONObject("""{"id":22,"type":"private","first_name":"Chat"}"""),
+                JSONObject("""{"id":23,"type":"private","first_name":"Other"}""")))
+        }
+        addBot(7, "Fixture", "7:fixture")
+        if (scenario == "switch") addBot(8, "Second", "8:fixture")
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        fun views() = controller.get().window.decorView.tree()
+        fun row(label: String) {
+            val text = views().filterIsInstance<TextView>().first { it.text.toString() == label }
+            generateSequence<View>(text) { it.parent as? View }.first { it.isClickable }.performClick()
+        }
+        fun back() = views().first { it.contentDescription == "חזרה" }.performClick()
+        try {
+            row("Fixture")
+            row("Chat")
+            awaitUi { views().filterIsInstance<EditText>().single().isEnabled }
+            views().first { it.contentDescription == "צרף או בחר אפשרות שליחה" }.performClick()
+            awaitUi { ShadowAlertDialog.getLatestAlertDialog()?.isShowing == true }
+            val list = ShadowAlertDialog.getLatestAlertDialog().listView
+            val photo = (0 until list.count).first { list.getItemAtPosition(it).toString() == "תמונה" }
+            list.performItemClick(list.adapter.getView(photo, null, list), photo, list.getItemIdAtPosition(photo))
+            shadowOf(Looper.getMainLooper()).idle()
+            val picker = shadowOf(controller.get()).nextStartedActivityForResult
+            assertEquals(Intent.ACTION_OPEN_DOCUMENT, picker.intent.action)
+            assertEquals("image/*", picker.intent.type)
+            when (scenario) {
+                "rotate" -> controller.recreate()
+                "replace" -> {
+                    app.store.saveBot(JSONObject("""{"id":7,"first_name":"Replaced"}"""), "7:replacement")
+                    controller.recreate()
+                }
+                "switch" -> { back(); back(); row("Second"); row("Chat") }
+                "other" -> { back(); row("Other") }
+            }
+            val uri = Uri.parse("content://il.botdeck.fixture/photo")
+            shadowOf(app.contentResolver).registerInputStream(uri, "fixture-pixels".byteInputStream())
+            // The new Activity after rotation has no shadow record of the old outgoing intent.
+            val callback = MainActivity::class.java.getDeclaredMethod("onActivityResult",
+                Integer.TYPE, Integer.TYPE, Intent::class.java).apply { isAccessible = true }
+            val result = Intent().setData(uri)
+            if (scenario == "cancel") callback.invoke(controller.get(), picker.requestCode, Activity.RESULT_CANCELED, null)
+            callback.invoke(controller.get(), picker.requestCode, Activity.RESULT_OK, result)
+            shadowOf(Looper.getMainLooper()).idle()
+            if (scenario == "rotate") {
+                awaitUi { app.store.messages(7, 22).isNotEmpty() }
+                val multipart = app.uploads.single()
+                assertTrue(multipart.contains("name=\"chat_id\"\r\n\r\n22\r\n"))
+                assertTrue(multipart.contains("name=\"photo\""))
+                assertTrue(multipart.contains("fixture-pixels"))
+            } else {
+                awaitUi { views().filterIsInstance<EditText>().single().isEnabled }
+                assertTrue(app.uploads.isEmpty())
+                assertTrue(app.store.messages(7, 22).isEmpty())
+            }
+            assertTrue(app.store.messages(7, 23).isEmpty())
+            assertTrue(app.store.messages(8, 22).isEmpty())
+        } finally {
+            app.store.removeBot(7)
+            app.store.removeBot(8)
+            app.releasePoll.countDown()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun rotatedPickerPreservesPhotoAndChat() = exercisePicker("rotate")
+    @Test fun cancelledPickerRejectsLateResult() = exercisePicker("cancel")
+    @Test fun pickerRejectsDifferentBotWithSameChatId() = exercisePicker("switch")
+    @Test fun pickerRejectsDifferentChat() = exercisePicker("other")
+    @Test fun pickerRejectsReplacedCredential() = exercisePicker("replace")
 
     @Test fun recreationUsesOnePollerAndLateWritesCannotRestoreDeletedHistory() {
         val app = RuntimeEnvironment.getApplication() as OfflineApp
