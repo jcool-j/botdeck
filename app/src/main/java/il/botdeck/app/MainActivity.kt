@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.content.res.ColorStateList
@@ -12,6 +13,7 @@ import android.content.res.Configuration
 import android.graphics.drawable.RippleDrawable
 import android.text.TextUtils
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -31,6 +33,12 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
     private lateinit var store: Store
+    private lateinit var wallpapers: WallpaperStore
+    private var pendingWallpaper: WallpaperChat? = null
+    private var savingWallpaper = false
+    private val wallpaperPickerRequest = 73
+    private fun wallpaperChat(bot: JSONObject, chat: JSONObject) = WallpaperChat(bot.optLong("id"), chat.optLong("id"))
+    private fun activeWallpaperChat(): WallpaperChat? = currentBot?.let { bot -> currentChat?.let { wallpaperChat(bot, it) } }
     private val ui = Handler(Looper.getMainLooper())
     private var root: LinearLayout? = null
     private var currentBot: JSONObject? = null
@@ -103,6 +111,9 @@ class MainActivity : Activity() {
     private fun wallpaper() = object : android.graphics.drawable.Drawable() {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = WALL_ACCENT; style = Paint.Style.STROKE; strokeWidth = dp(1).toFloat() }
         override fun draw(canvas: Canvas) {
+            val save = canvas.save()
+            canvas.clipRect(bounds)
+            canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
             canvas.drawColor(CHAT_BG)
             val step = dp(48).coerceAtLeast(1)
             for (y in 0..bounds.height() step step) for (x in 0..bounds.width() step step) {
@@ -113,6 +124,7 @@ class MainActivity : Activity() {
                 canvas.drawRect(cx + dp(13), cy + dp(14), cx + dp(19), cy + dp(20), paint)
                 canvas.restore()
             }
+            canvas.restoreToCount(save)
         }
         override fun setAlpha(alpha: Int) { paint.alpha = alpha }
         override fun setColorFilter(filter: android.graphics.ColorFilter?) { paint.colorFilter = filter }
@@ -147,6 +159,14 @@ class MainActivity : Activity() {
                             lineTo(14f, 6f); cubicTo(18f, 2f, 24f, 8f, 20f, 12f); lineTo(12f, 20f)
                         }; canvas.drawPath(path, paint)
                     }
+                    "wallpaper" -> {
+                        canvas.drawRoundRect(3f, 4f, 21f, 20f, 3f, 3f, paint)
+                        canvas.drawCircle(15.5f, 8.5f, 1.5f, paint)
+                        canvas.drawLine(4f, 17f, 9f, 12f, paint)
+                        canvas.drawLine(9f, 12f, 13f, 16f, paint)
+                        canvas.drawLine(13f, 16f, 16f, 13f, paint)
+                        canvas.drawLine(16f, 13f, 20f, 17f, paint)
+                    }
                     "send" -> {
                         paint.style = Paint.Style.FILL
                         val path = android.graphics.Path().apply { moveTo(3f, 12f); lineTo(21f, 4f); lineTo(18f, 21f); lineTo(12f, 16f); lineTo(17f, 9f); lineTo(9f, 14f); close() }
@@ -168,10 +188,25 @@ class MainActivity : Activity() {
         window.navigationBarColor = SURFACE
         window.decorView.systemUiVisibility = if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         store = Store(this)
+        wallpapers = WallpaperStore(this)
         val migrated = store.migrateLegacyTokens()
-        store.bots().forEach { startPolling(it) }
-        showBots()
+        val bots = store.bots()
+        bots.forEach { startPolling(it) }
+        val restoreBot = savedInstanceState?.getLong("active_bot")?.let { id -> bots.find { it.optLong("id") == id } }
+        val restoreChat = savedInstanceState?.getLong("active_chat")?.let { id ->
+            restoreBot?.let { store.chats(it.optLong("id")).find { chat -> chat.optLong("id") == id } }
+        }
+        if (restoreBot != null && restoreChat != null) showChat(restoreBot, restoreChat)
+        else if (restoreBot != null) showChats(restoreBot) else showBots()
+        if (savedInstanceState?.getBoolean("wallpaper_gallery_open") == true) pendingWallpaper = activeWallpaperChat()
         if (!migrated) toast("לא ניתן להצפין טוקנים ישנים. הטוקנים לא נמחקו, נסה לפתוח מחדש את האפליקציה.")
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        currentBot?.let { outState.putLong("active_bot", it.optLong("id")) }
+        currentChat?.let { outState.putLong("active_chat", it.optLong("id")) }
+        outState.putBoolean("wallpaper_gallery_open", pendingWallpaper != null)
     }
 
     // ---------- helpers ----------
@@ -242,13 +277,19 @@ class MainActivity : Activity() {
             }
         }
         bar.addView(identity)
-        actions.forEach { (label, fn) -> bar.addView(iconButton(if (label.startsWith("＋")) "add" else "more",
-            label.removePrefix("＋").trim(), Color.WHITE, action = fn)) }
+        actions.forEach { (label, fn) ->
+            val kind = when {
+                label.startsWith("＋") -> "add"
+                label == "רקע הצ'אט" -> "wallpaper"
+                else -> "more"
+            }
+            bar.addView(iconButton(kind, label.removePrefix("＋").trim(), Color.WHITE, action = fn))
+        }
         outer.addView(bar)
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             isFillViewport = true
-            if (isChat) background = wallpaper() else setBackgroundColor(SURFACE)
+            if (!isChat) setBackgroundColor(SURFACE)
         }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(0, dp(if (isChat) 10 else 0), 0, dp(8))
@@ -684,8 +725,10 @@ class MainActivity : Activity() {
         if (!sameChat) { replyTo = null; editing = null }
         currentBot = bot; currentChat = chat
         val content = screen(chatTitle(chat), back = { showChats(bot) },
-            actions = listOf("פעולות צ'אט" to { chatActions(bot, chat) }), isChat = true,
+            actions = listOf("רקע הצ'אט" to { if (!savingWallpaper) showWallpaperPicker(wallpaperChat(bot, chat)) },
+                "פעולות צ'אט" to { chatActions(bot, chat) }), isChat = true,
             subtitle = chatKindLabel(chat), avatarId = chat.optLong("id"), onIdentity = { chatInfo(bot, chat) })
+        refreshChatWallpaper(wallpaperChat(bot, chat))
         renderMessages(bot, chat, content, true)
         // compose bar appended to outer layout
         val outer = content.parent.parent as LinearLayout
@@ -816,6 +859,162 @@ class MainActivity : Activity() {
         if (items.isEmpty()) toast("אין פעולות שליחה זמינות") else menu("שליחה / אפשרויות", items)
     }
 
+    // ---------- local chat wallpapers ----------
+    private fun wallpaperDrawable(choice: WallpaperChoice, photo: Bitmap? = null): Drawable = when (choice) {
+        WallpaperChoice.Original -> wallpaper()
+        is WallpaperChoice.Preset -> paletteWallpaper(choice.index, dark)
+        is WallpaperChoice.Photo -> photo?.let { WallpaperBitmapDrawable(it, crop = true) } ?: wallpaper()
+    }
+
+    private fun showWallpaperOn(view: View, choice: WallpaperChoice, pendingImage: Bitmap? = null) {
+        view.tag = choice
+        val cached = pendingImage ?: (choice as? WallpaperChoice.Photo)?.let(wallpapers::cachedPhoto)
+        view.background = wallpaperDrawable(choice, cached)
+        if (choice is WallpaperChoice.Photo && cached == null) thread {
+            val bitmap = wallpapers.loadPhoto(choice)
+            ui.post {
+                if (!isDestroyed && view.tag == choice && bitmap != null) {
+                    view.background = wallpaperDrawable(choice, bitmap)
+                }
+            }
+        }
+    }
+
+    private fun refreshChatWallpaper(target: WallpaperChat) {
+        if (activeWallpaperChat() != target) return
+        (root?.parent as? ScrollView)?.let { showWallpaperOn(it, wallpapers.choiceFor(target)) }
+    }
+
+    private fun applyWallpaper(target: WallpaperChat, choice: WallpaperChoice?, photo: Bitmap?, global: Boolean) {
+        if (savingWallpaper) return
+        savingWallpaper = true
+        thread {
+            val saved = try {
+                if (global) wallpapers.setGlobal(requireNotNull(choice), photo)
+                else wallpapers.setChat(target, choice, photo)
+                true
+            } catch (_: Exception) { false }
+            ui.post {
+                savingWallpaper = false
+                if (!isDestroyed && !isFinishing) {
+                    // Update only the background, preserving scroll position and any message draft.
+                    activeWallpaperChat()?.let(::refreshChatWallpaper)
+                    toast(when {
+                        !saved -> "לא ניתן לשמור את הרקע. אפשר לנסות שוב."
+                        global && wallpapers.chatChoice(target) != null -> "ברירת המחדל נשמרה. הרקע האישי בצ'אט הזה לא השתנה."
+                        else -> "הרקע נשמר"
+                    })
+                }
+            }
+        }
+    }
+
+    private fun showWallpaperPicker(target: WallpaperChat, chosenPhoto: Bitmap? = null) {
+        if (target != activeWallpaperChat() || savingWallpaper) return
+        val customPhoto = chosenPhoto?.let { WallpaperChoice.freshPhoto() }
+        var selected = customPhoto ?: wallpapers.choiceFor(target)
+        val layout = form().apply { setPaddingRelative(dp(16), dp(4), dp(16), dp(12)) }
+        val scroll = ScrollView(this).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            addView(layout)
+        }
+        val preview = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.BOTTOM
+            setPaddingRelative(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                .apply { bottomMargin = dp(8) }
+            contentDescription = "תצוגה מקדימה של הרקע"
+            for ((label, outgoing) in listOf("היי! איך נראה הרקע החדש?" to false, "נראה טוב!" to true)) {
+                addView(tv(label, 14f).apply {
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    background = bg(if (outgoing) OUT else SURFACE, 13)
+                    setPaddingRelative(dp(10), dp(5), dp(10), dp(5))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        .apply { gravity = if (outgoing) Gravity.START else Gravity.END; topMargin = dp(4) }
+                })
+            }
+        }
+        val dialog = AlertDialog.Builder(this).setCustomTitle(menuTitle("רקע הצ'אט")).setView(scroll)
+            .setNegativeButton("ביטול", null)
+            .setPositiveButton("החלת הרקע", null)
+            .create()
+        val tiles = mutableListOf<Pair<WallpaperChoice, View>>()
+        val title = tv("", 13f, MUTED)
+        fun label(choice: WallpaperChoice) = when (choice) {
+            WallpaperChoice.Original -> "הרקע של BotDeck"
+            is WallpaperChoice.Photo -> "תמונה מהגלריה"
+            is WallpaperChoice.Preset -> if (BundledWallpaperPalettes.colors(choice.index, dark).size == 1)
+                "צבע ${choice.index - GRADIENT_PRESETS + 1}" else "מעבר צבעים ${choice.index + 1}"
+        }
+        fun drawSelection() {
+            title.text = label(selected)
+            showWallpaperOn(preview, selected, chosenPhoto.takeIf { selected == customPhoto })
+            tiles.forEach { (choice, tile) ->
+                tile.isSelected = selected == choice
+                tile.setBackgroundColor(if (tile.isSelected) TEAL else LINE)
+            }
+        }
+        layout.addView(tv("הרקע יוצג רק ב־BotDeck במכשיר הזה.", 14f, MUTED))
+        layout.addView(preview)
+        layout.addView(title)
+        layout.addView(btn("בחירת תמונה מהגלריה", filled = false) {
+            pendingWallpaper = target
+            try {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    type = "image/*"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                }, wallpaperPickerRequest)
+                dialog.dismiss()
+            } catch (_: android.content.ActivityNotFoundException) {
+                pendingWallpaper = null
+                toast("לא נמצאה גלריה לבחירת תמונה")
+            }
+        })
+        if (wallpapers.chatChoice(target) != null) layout.addView(btn("חזרה לרקע הכללי", filled = false) {
+            dialog.dismiss()
+            applyWallpaper(target, null, null, global = false)
+        })
+        fun tilesFor(choices: List<WallpaperChoice>) {
+            for (chunk in choices.chunked(3)) layout.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                for (choice in chunk) addView(FrameLayout(this@MainActivity).apply {
+                    contentDescription = label(choice)
+                    isFocusable = true
+                    setPadding(dp(3), dp(3), dp(3), dp(3))
+                    layoutParams = LinearLayout.LayoutParams(0, dp(56), 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+                    addView(View(this@MainActivity).apply {
+                        background = wallpaperDrawable(choice)
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    setOnClickListener { selected = choice; drawSelection(); scroll.smoothScrollTo(0, 0) }
+                    tiles.add(choice to this)
+                })
+                repeat(3 - chunk.size) { addView(View(this@MainActivity), LinearLayout.LayoutParams(0, dp(56), 1f)) }
+            })
+        }
+        val presets = (0 until BundledWallpaperPalettes.count).map { WallpaperChoice.Preset(it) }
+        layout.addView(menuTitle("רקעים ומעברי צבעים"))
+        tilesFor(listOf(WallpaperChoice.Original) + presets.take(GRADIENT_PRESETS))
+        layout.addView(menuTitle("צבעים חלקים"))
+        tilesFor(presets.drop(GRADIENT_PRESETS))
+        drawSelection()
+        dialog.show()
+        dialog.window?.decorView?.layoutDirection = View.LAYOUT_DIRECTION_RTL
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            dialog.dismiss()
+            val bitmap = chosenPhoto.takeIf { selected == customPhoto }
+            menu("איפה להחיל את הרקע?", listOf(
+                "רק בצ'אט הזה" to { applyWallpaper(target, selected, bitmap, global = false) },
+                "ברירת מחדל לצ'אטים בלי רקע אישי" to { applyWallpaper(target, selected, bitmap, global = true) }
+            ))
+        }
+    }
+
+    private companion object {
+        private const val GRADIENT_PRESETS = 9
+    }
+
     private fun pickFile(method: String, mime: String) {
         pendingUpload = method
         startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply {
@@ -826,6 +1025,25 @@ class MainActivity : Activity() {
     @Deprecated("deprecated")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == wallpaperPickerRequest) {
+            val target = pendingWallpaper
+            pendingWallpaper = null
+            if (target != null && target == activeWallpaperChat()) {
+                val picked = data?.data
+                if (resultCode == RESULT_OK && picked != null) {
+                    thread {
+                        val image = runCatching { wallpapers.readGalleryPhoto(picked) }.getOrNull()
+                        ui.post {
+                            if (!isFinishing && !isDestroyed && activeWallpaperChat() == target) {
+                                if (image == null) toast("לא ניתן לפתוח את התמונה. אפשר לבחור תמונה אחרת.")
+                                showWallpaperPicker(target, image)
+                            }
+                        }
+                    }
+                } else showWallpaperPicker(target)
+            }
+            return
+        }
         if (requestCode != 42 || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         val bot = currentBot ?: return; val chat = currentChat ?: return
@@ -999,7 +1217,9 @@ class MainActivity : Activity() {
             } }))
         }
         items.add("הסר מהרשימה (מקומי)" to {
-            store.saveChats(bot.optLong("id"), store.chats(bot.optLong("id")).filter { it.optLong("id") != cid }); showChats(bot)
+            store.saveChats(bot.optLong("id"), store.chats(bot.optLong("id")).filter { it.optLong("id") != cid })
+            bgTask { wallpapers.setChat(wallpaperChat(bot, chat), null, null); null }
+            showChats(bot)
         })
         menu("פעולות צ'אט: ${chatTitle(chat)}", items)
     }
@@ -1291,7 +1511,9 @@ class MainActivity : Activity() {
                 "נמחק, ה־polling חוזר לעבוד ✅" } },
             "📥 משוך עדכונים ממתינים עכשיו" to { toast("האפליקציה מושכת עדכונים ברקע כל הזמן") },
             "🗑 מחק בוט מהאפליקציה" to {
-                store.removeBot(bot.optLong("id")); showBots() }
+                store.removeBot(bot.optLong("id"))
+                bgTask { wallpapers.clearBot(bot.optLong("id")); null }
+                showBots() }
         ))
     }
 
