@@ -2,66 +2,110 @@ package il.botdeck.app
 
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 
-class ApiException(msg: String) : Exception(msg)
+class ApiException(msg: String, val code: Int? = null, val retryAfter: Int? = null) : Exception(msg)
 
-/** לקוח Telegram Bot API מינימלי על HttpURLConnection, בלי תלויות. */
-class TelegramApi(private val token: String) {
-    private val base = "https://api.telegram.org/bot$token"
-
-    fun call(method: String, params: JSONObject = JSONObject()): Any? {
-        val conn = (URL("$base/$method").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            instanceFollowRedirects = false
-            connectTimeout = 15000
-            readTimeout = if (method == "getUpdates") 40000 else 30000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json")
-        }
-        conn.outputStream.use { it.write(params.toString().toByteArray(Charsets.UTF_8)) }
-        return parse(conn)
+internal class TelegramApi(
+    private val token: String,
+    private val open: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }
+) {
+    init {
+        if (!token.matches(Regex("[0-9]+:[A-Za-z0-9_-]+"))) throw ApiException("פורמט הטוקן אינו תקין")
     }
 
+    private fun request(method: String, timeout: Int, write: (HttpURLConnection) -> Unit): Any {
+        try {
+            val conn = open(URL("https://api.telegram.org/bot$token/$method"))
+            try {
+                conn.requestMethod = "POST"
+                conn.instanceFollowRedirects = false
+                conn.useCaches = false
+                conn.connectTimeout = 15000
+                conn.readTimeout = timeout
+                conn.doOutput = true
+                write(conn)
+                return parse(conn)
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: IOException) {
+            // Transport exceptions can include the full URL, including the token.
+            throw ApiException("החיבור נקטע. יש לבדוק את הרשת ואת מצב הפעולה לפני ניסיון נוסף.")
+        }
+    }
+
+    fun call(method: String, params: JSONObject = JSONObject()): Any =
+        request(method, if (method == "getUpdates") 40000 else 30000) { conn ->
+            val bytes = params.toString().toByteArray()
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            conn.setFixedLengthStreamingMode(bytes.size)
+            conn.outputStream.use { it.write(bytes) }
+        }
+
+    private fun invalid(): Nothing = throw ApiException("תשובה לא תקינה מטלגרם")
     fun callObj(method: String, params: JSONObject = JSONObject()): JSONObject =
-        call(method, params) as? JSONObject ?: JSONObject()
+        call(method, params) as? JSONObject ?: invalid()
     fun callArr(method: String, params: JSONObject = JSONObject()): JSONArray =
-        call(method, params) as? JSONArray ?: JSONArray()
+        call(method, params) as? JSONArray ?: invalid()
     fun callBool(method: String, params: JSONObject = JSONObject()): Boolean =
-        call(method, params) as? Boolean ?: false
+        (call(method, params) as? Boolean)?.takeIf { it } ?: throw ApiException("טלגרם לא אישרה את הפעולה")
 
-    /** שליחת קובץ multipart: sendPhoto / sendDocument / sendVideo / sendAudio / sendVoice / sendAnimation / sendSticker */
-    fun upload(method: String, field: String, fileName: String, mime: String,
-               data: ByteArray, extra: JSONObject = JSONObject()): JSONObject {
-        val boundary = "----BotDeck" + UUID.randomUUID().toString().replace("-", "")
-        val conn = (URL("$base/$method").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"; instanceFollowRedirects = false; connectTimeout = 15000; readTimeout = 120000; doOutput = true
-            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-        }
-        val out = ByteArrayOutputStream()
-        fun part(name: String, value: String) {
-            out.write("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n".toByteArray())
-        }
-        extra.keys().forEach { k -> part(k, extra.opt(k)?.toString() ?: "") }
-        out.write("--$boundary\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"$fileName\"\r\nContent-Type: $mime\r\n\r\n".toByteArray())
-        out.write(data); out.write("\r\n--$boundary--\r\n".toByteArray())
-        conn.outputStream.use { it.write(out.toByteArray()) }
-        return parse(conn) as? JSONObject ?: JSONObject()
+    fun upload(method: String, field: String, fileName: String, mime: String, data: InputStream,
+               extra: JSONObject = JSONObject()): JSONObject {
+        val boundary = "----BotDeck${UUID.randomUUID()}"
+        val name = fileName.substringAfterLast('/').substringAfterLast('\\')
+            .filterNot { it.isISOControl() || it == '"' }.take(200).ifBlank { "file" }
+        val type = mime.takeIf { it.matches(Regex("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+")) }
+            ?: "application/octet-stream"
+        val maxBytes = uploadLimit(method)
+        return request(method, 120000) { conn ->
+            conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+            conn.setChunkedStreamingMode(32 * 1024)
+            conn.outputStream.buffered().use { out ->
+                fun write(s: String) = out.write(s.toByteArray())
+                extra.keys().forEach { key ->
+                    write("--$boundary\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n${extra.get(key)}\r\n")
+                }
+                write("--$boundary\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"$name\"\r\nContent-Type: $type\r\n\r\n")
+                val buffer = ByteArray(32 * 1024)
+                var total = 0
+                while (true) {
+                    val count = data.read(buffer)
+                    if (count < 0) break
+                    total += count
+                    if (total > maxBytes) throw ApiException("הקובץ גדול מהמותר (${maxBytes / 1048576} MB)")
+                    out.write(buffer, 0, count)
+                }
+                if (total == 0) throw ApiException("הקובץ ריק")
+                write("\r\n--$boundary--\r\n")
+            }
+        } as? JSONObject ?: invalid()
     }
 
-    private fun parse(conn: HttpURLConnection): Any? {
+    private fun parse(conn: HttpURLConnection): Any {
         val code = conn.responseCode
-        val stream: InputStream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-        val text = stream.bufferedReader().use { it.readText() }
-        val json = try { JSONObject(text) } catch (_: Exception) { throw ApiException("תשובה לא תקינה מהשרת ($code)") }
-        if (!json.optBoolean("ok")) {
-            val desc = json.optString("description", "שגיאה לא ידועה")
-            throw ApiException("$desc (${json.optInt("error_code", code)})")
+        val success = code in 200..299
+        val stream = if (success) conn.inputStream else conn.errorStream
+        val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+        val json = try { JSONObject(text) } catch (_: Exception) {
+            throw ApiException("תשובה לא תקינה מהשרת ($code)", code)
         }
-        return json.opt("result")
+        if (!success || json.opt("ok") != true) {
+            val desc = json.optString("description", "שגיאה מטלגרם")
+                .replace(token, "[טוקן מוסתר]").replace(Regex("[0-9]+:[A-Za-z0-9_-]+"), "[טוקן מוסתר]")
+            val error = json.optInt("error_code", code)
+            val retry = json.optJSONObject("parameters")?.optInt("retry_after")?.takeIf { it > 0 }
+            val message = retry?.let { "יש להמתין $it שניות לפני ניסיון נוסף" } ?: "$desc ($error)"
+            throw ApiException(message, error, retry)
+        }
+        if (json.isNull("result")) invalid()
+        return json.get("result")
     }
 }
+
+internal fun uploadLimit(method: String) = (if (method == "sendPhoto") 10 else 50) * 1024 * 1024

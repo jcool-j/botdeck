@@ -94,7 +94,7 @@ class MainActivity : Activity() {
             null
         }
     }
-    private var pendingUpload: String? = null // method
+    private var pendingUpload: Bundle? = null
     private val dark get() = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     private fun color(light: String, night: String) = Color.parseColor(if (dark) night else light)
     private val TEAL get() = color("#1686B8", "#69B9F0")
@@ -199,6 +199,7 @@ class MainActivity : Activity() {
         if (restoreBot != null && restoreChat != null) showChat(restoreBot, restoreChat)
         else if (restoreBot != null) showChats(restoreBot) else showBots()
         if (savedInstanceState?.getBoolean("wallpaper_gallery_open") == true) pendingWallpaper = activeWallpaperChat()
+        pendingUpload = savedInstanceState?.getBundle("upload")
         if (!migrated) toast("לא ניתן להצפין טוקנים ישנים. הטוקנים לא נמחקו, נסה לפתוח מחדש את האפליקציה.")
     }
 
@@ -206,6 +207,7 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
         currentBot?.let { outState.putLong("active_bot", it.optLong("id")) }
         currentChat?.let { outState.putLong("active_chat", it.optLong("id")) }
+        outState.putBundle("upload", pendingUpload)
         outState.putBoolean("wallpaper_gallery_open", pendingWallpaper != null)
     }
 
@@ -337,8 +339,8 @@ class MainActivity : Activity() {
         thread {
             try { work()?.let { toast(it) } }
             catch (e: Exception) {
-                val safeMessage = e.message.orEmpty().replace(Regex("[0-9]{5,}:[A-Za-z0-9_-]{10,}"), "[טוקן מוסתר]")
-                toast("שגיאה: ${safeMessage.ifBlank { "הפעולה לא הושלמה" }}")
+                val message = (e as? ApiException)?.message ?: "הפעולה לא הושלמה"
+                toast("שגיאה: $message")
             }
         }
     }
@@ -1016,10 +1018,23 @@ class MainActivity : Activity() {
     }
 
     private fun pickFile(method: String, mime: String) {
-        pendingUpload = method
-        startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply {
-            type = mime; addCategory(Intent.CATEGORY_OPENABLE)
-        }, 42)
+        val target = activeWallpaperChat() ?: return
+        pendingUpload = Bundle().apply {
+            putString("method", method)
+            putLong("bot", target.botId)
+            putLong("chat", target.chatId)
+            putString("revision", currentBot?.optString("credential_revision"))
+            putBoolean("silent", silent)
+            putLong("reply", replyTo?.optLong("id") ?: 0)
+        }
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                type = mime; addCategory(Intent.CATEGORY_OPENABLE)
+            }, 42)
+        } catch (_: android.content.ActivityNotFoundException) {
+            pendingUpload = null
+            toast("לא נמצא יישום לבחירת קובץ")
+        }
     }
 
     @Deprecated("deprecated")
@@ -1044,10 +1059,20 @@ class MainActivity : Activity() {
             }
             return
         }
-        if (requestCode != 42 || resultCode != RESULT_OK) return
+        if (requestCode != 42) return
+        val pending = pendingUpload
+        pendingUpload = null
+        if (resultCode != RESULT_OK || pending == null) return
         val uri = data?.data ?: return
-        val bot = currentBot ?: return; val chat = currentChat ?: return
-        val method = pendingUpload ?: "sendDocument"
+        val bot = currentBot ?: return
+        val chat = currentChat ?: return
+        if (uri.scheme != "content" || pending.getLong("bot") != bot.optLong("id") ||
+            pending.getLong("chat") != chat.optLong("id") ||
+            pending.getString("revision") != bot.optString("credential_revision")) {
+            toast("הקובץ לא נשלח. יש לבחור אותו שוב בצ'אט המתאים.")
+            return
+        }
+        val method = pending.getString("method") ?: return
         val field = when (method) {
             "sendPhoto" -> "photo"; "sendVideo" -> "video"; "sendAudio" -> "audio"
             "sendVoice" -> "voice"; "sendAnimation" -> "animation"; else -> "document"
@@ -1058,19 +1083,25 @@ class MainActivity : Activity() {
                 "sendVoice" -> SendKind.VOICE; "sendAnimation" -> SendKind.OTHER; else -> SendKind.DOCUMENT
             })
             var name = "file"
-            contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+            contentResolver.query(uri, columns, null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
                     val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     if (i >= 0) name = c.getString(i) ?: name
+                    val size = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (size >= 0 && !c.isNull(size) && c.getLong(size) > uploadLimit(method))
+                        throw ApiException("הקובץ גדול מהמותר (${uploadLimit(method) / 1048576} MB)")
                 }
             }
-            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: throw Exception("לא ניתן לקרוא את הקובץ")
             val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-            val res = api(bot).upload(method, field, name, mime, bytes,
-                JSONObject().put("chat_id", chat.optLong("id")))
+            val extra = JSONObject().put("chat_id", chat.optLong("id"))
+            if (pending.getBoolean("silent")) extra.put("disable_notification", true)
+            val replyId = pending.getLong("reply")
+            if (replyId > 0) extra.put("reply_parameters", JSONObject().put("message_id", replyId))
+            val res = contentResolver.openInputStream(uri)?.use {
+                api(bot).upload(method, field, name, mime, it, extra)
+            } ?: throw ApiException("לא ניתן לקרוא את הקובץ")
             saveMessage(bot, res, outgoing = true)
-            ui.post { showChat(bot, chat) }
             "נשלח ✅"
         }
     }
