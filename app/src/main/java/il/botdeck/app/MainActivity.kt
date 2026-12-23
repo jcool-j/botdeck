@@ -45,6 +45,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private var root: LinearLayout? = null
     private var currentBot: JSONObject? = null
     private var currentChat: JSONObject? = null
+    // Non-null for a chat opened from local search, including a chat-title-only match.
+    private data class LocalSearchView(val messageId: Long?)
+    private var localSearchView: LocalSearchView? = null
     private var draft = Composer("", 0)
     private var activeInput: EditText? = null
     private val accessByChat = mutableMapOf<Pair<Long, Long>, ChatAccess>() // UI thread only
@@ -209,7 +212,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 currentBot = restoreBot
                 currentChat = restoreChat
             }
-            showChat(restoreBot, restoreChat, threadId = savedInstanceState?.getLong("active_thread") ?: 0)
+            val search = savedInstanceState?.getBundle("active_local_search")?.let { state ->
+                LocalSearchView(state.getLong("message").takeIf { state.containsKey("message") })
+            }
+            showChat(restoreBot, restoreChat, threadId = savedInstanceState?.getLong("active_thread") ?: 0,
+                fromSearch = search)
         }
         else if (restoreBot != null) showChats(restoreBot) else showBots()
         if (savedInstanceState?.getBoolean("wallpaper_gallery_open") == true) pendingWallpaper = activeWallpaperChat()
@@ -235,6 +242,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         currentBot?.let { outState.putLong("active_bot", it.optLong("id")) }
         currentChat?.let { outState.putLong("active_chat", it.optLong("id")) }
         outState.putLong("active_thread", draft.threadId)
+        localSearchView?.let { search ->
+            outState.putBundle("active_local_search", Bundle().apply {
+                search.messageId?.let { putLong("message", it) }
+            })
+        }
         outState.putBundle("upload", pendingUpload)
         outState.putBoolean("wallpaper_gallery_open", pendingWallpaper != null)
     }
@@ -283,7 +295,13 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val bot = currentBot?.takeIf { it.optLong("id") == botId } ?: return
         val chat = currentChat
         if (chat != null && chat.optLong("id") != chatId) return
-        if (roleChanged && chat != null) loadComposerAccess(bot, chat)
+        if (roleChanged && chat != null) {
+            if (localSearchView != null) {
+                // Drop permissions from any earlier manual refresh without making an automatic request.
+                accessRequest++
+                activeComposer?.invoke(ChatAccess(ChatKind.UNKNOWN))
+            } else loadComposerAccess(bot, chat)
+        }
         // Collapse bursts of updates into a single render without delaying later batches.
         if (!refreshPending) {
             refreshPending = true
@@ -461,7 +479,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (sec == 0L) "" else SimpleDateFormat("dd/MM HH:mm", Locale("he")).format(Date(sec * 1000))
     // ---------- bots screen ----------
     private fun showBots() {
-        currentBot = null; currentChat = null; activeComposer = null
+        currentBot = null; currentChat = null; activeComposer = null; localSearchView = null
         draft = Composer("", 0); activeInput = null
         val content = screen("BotDeck", actions = listOf("＋ הוסף בוט" to { addBotDialog() }), subtitle = "הבוטים שלי")
         val bots = store.bots()
@@ -508,7 +526,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     // ---------- chats screen ----------
     private fun showChats(bot: JSONObject) {
         activeComposer = null
-        currentBot = bot; currentChat = null
+        currentBot = bot; currentChat = null; localSearchView = null
         draft = Composer("", 0); activeInput = null
         val content = screen(bot.optString("name"), back = { showBots() },
             actions = listOf("＋ הוסף צ'אט" to { addChatDialog(bot) }, "ניהול הבוט" to { botActions(bot) }),
@@ -547,7 +565,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     if (currentBot !== bot || currentChat != null || !store.isCurrent(bot)) return@post
                     if (hits.isEmpty()) toast("לא נמצאו תוצאות במכשיר")
                     else menu("תוצאות במכשיר", hits.map { hit -> hit.label to {
-                        showChat(bot, hit.chat, localOnly = true, focusId = hit.messageId, threadId = hit.threadId)
+                        showChat(bot, hit.chat, threadId = hit.threadId, fromSearch = LocalSearchView(hit.messageId))
                     } })
                 }
                 null
@@ -571,7 +589,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     // ---------- chat screen ----------
     private var activeComposer: ((ChatAccess) -> Unit)? = null
     private var accessRequest = 0L
-    private fun loadComposerAccess(bot: JSONObject, chat: JSONObject) {
+    private fun loadComposerAccess(bot: JSONObject, chat: JSONObject, manual: Boolean = false) {
+        if (localSearchView != null && !manual) return
         val key = accessKey(bot, chat)
         val composer = activeComposer
         val request = ++accessRequest
@@ -588,7 +607,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
     private fun msgClock(sec: Long): String = if (sec <= 0) "" else SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(sec * 1000))
-    private fun renderMessages(bot: JSONObject, chat: JSONObject, content: LinearLayout, scrollToEnd: Boolean, focusId: Long? = null) {
+    private fun renderMessages(bot: JSONObject, chat: JSONObject, content: LinearLayout, scrollToEnd: Boolean) {
+        val focusId = localSearchView?.messageId
         var match: View? = null
         val scroll = content.parent as ScrollView
         val previousY = scroll.scrollY
@@ -674,18 +694,19 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
             if (m.optLong("id") == focusId) {
                 match = bubble
+                bubble.isActivated = true
                 (bubble.background as GradientDrawable).setStroke(dp(2), TEAL)
             }
             content.addView(bubble)
         }
         scroll.post {
             val target = match
-            if (target != null) {
+            if (target != null && scrollToEnd) {
                 scroll.scrollTo(0, (target.top - dp(16)).coerceAtLeast(0))
                 target.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
             } else {
-                if (focusId != null) toast("ההודעה כבר אינה שמורה במכשיר")
-                scroll.scrollTo(0, if (scrollToEnd || nearEnd) content.height else previousY)
+                if (focusId != null && target == null && scrollToEnd) toast("ההודעה כבר אינה שמורה במכשיר")
+                scroll.scrollTo(0, if (scrollToEnd || (focusId == null && nearEnd)) content.height else previousY)
             }
         }
     }
@@ -744,18 +765,25 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private fun showChat(bot: JSONObject, chat: JSONObject, keepScroll: Boolean = false,
-                         localOnly: Boolean = false, focusId: Long? = null, threadId: Long = 0) {
+                         threadId: Long = 0, fromSearch: LocalSearchView? = null) {
         val sameChat = currentBot?.optLong("id") == bot.optLong("id") && currentChat?.optLong("id") == chat.optLong("id")
         if (keepScroll && sameChat) { root?.let { renderMessages(bot, chat, it, false) }; return }
-        if (!sameChat) draft = Composer(bot.getString("credential_revision"), chat.getLong("id"),
-            if (chat.isForum()) threadId else 0)
+        if (!sameChat) {
+            draft = Composer(bot.getString("credential_revision"), chat.getLong("id"),
+                if (chat.isForum()) threadId else 0)
+            localSearchView = null
+        }
+        if (fromSearch != null) {
+            localSearchView = fromSearch
+            accessByChat.remove(accessKey(bot, chat))
+        }
         currentBot = bot; currentChat = chat
         val content = screen(chatTitle(chat), back = { showChats(bot) },
             actions = listOf("רקע הצ'אט" to { if (!savingWallpaper) showWallpaperPicker(wallpaperChat(bot, chat)) },
                 "פעולות צ'אט" to { chatActions(bot, chat) }), isChat = true,
             subtitle = chatKindLabel(chat), avatarId = chat.optLong("id"), onIdentity = { chatInfo(bot, chat) })
         refreshChatWallpaper(wallpaperChat(bot, chat))
-        renderMessages(bot, chat, content, true, focusId)
+        renderMessages(bot, chat, content, true)
         // compose bar appended to outer layout
         val outer = content.parent.parent as LinearLayout
         if (chat.isForum()) {
@@ -766,7 +794,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     if (id != draft.threadId) {
                         fun switch() {
                             draft = Composer(bot.getString("credential_revision"), chat.getLong("id"), id)
-                            showChat(bot, chat, localOnly = localOnly)
+                            localSearchView = localSearchView?.copy(messageId = null)
+                            showChat(bot, chat)
                         }
                         if (draft.text.isNotEmpty() || draft.edit != null || draft.reply != null)
                             menu("לעבור נושא ולוותר על הטיוטה הנוכחית?", listOf("מעבר נושא" to { switch() }))
@@ -810,7 +839,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         val send = iconButton("send", if (draft.edit == null) "שלח" else "שמור עריכה", TEAL) { sendText(bot, chat, textIn) }
         val notice = tv("", 14f, MUTED).apply { setPaddingRelative(dp(12), dp(12), dp(8), dp(12)) }
-        val retry = btn("רענן", false) { loadComposerAccess(bot, chat) }
+        val retry = btn("רענן", false) { loadComposerAccess(bot, chat, manual = true) }
         bar.addView(attach); bar.addView(textIn); bar.addView(send)
         bar.addView(notice, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar.addView(retry)
@@ -824,6 +853,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             attach.visibility = if (anySend && draft.edit == null) View.VISIBLE else View.GONE
             notice.text = when {
                 access.directMessages -> "הודעות ישירות לערוצים אינן נתמכות"
+                access.kind == ChatKind.UNKNOWN && localSearchView != null -> "תצוגה מקומית · רענון לבדיקת הרשאות"
                 access.kind == ChatKind.UNKNOWN -> "טרם אומתו הרשאות השליחה"
                 anySend -> "שליחת טקסט אינה זמינה"
                 else -> "לבוט אין הרשאת שליחה"
@@ -832,9 +862,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             retry.visibility = if (access.kind == ChatKind.UNKNOWN) View.VISIBLE else View.GONE
         }
         val key = accessKey(bot, chat)
-        activeComposer?.invoke(if (localOnly) ChatAccess(ChatKind.UNKNOWN) else accessByChat[key] ?: ChatAccess(ChatKind.UNKNOWN))
-        if (localOnly) notice.text = "תצוגה מקומית · רענון לבדיקת הרשאות"
-        else if (!keepScroll || key !in accessByChat) loadComposerAccess(bot, chat)
+        activeComposer?.invoke(accessByChat[key] ?: ChatAccess(ChatKind.UNKNOWN))
+        loadComposerAccess(bot, chat)
     }
 
     private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null) {
