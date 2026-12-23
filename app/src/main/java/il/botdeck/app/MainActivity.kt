@@ -728,7 +728,13 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             actions = listOf("＋ הוסף צ'אט" to { addChatDialog(bot) }, "ניהול הבוט" to { botActions(bot) }),
             subtitle = bot.optString("username").takeIf { it.isNotBlank() }?.let { "@$it" } ?: "הצ׳אטים שלי", avatarId = bot.optLong("id"), onIdentity = {
                 menu("החלפת בוט", store.bots().map { other ->
-                    "${other.optString("name")} · @${other.optString("username")}" to {
+                    val label = buildList {
+                        add(other.optString("name").ifBlank { "בוט" })
+                        other.optString("username").takeIf { it.isNotBlank() }?.let { add("@$it") }
+                        if (other.optLong("id") == bot.optLong("id")) add("הבוט הפעיל")
+                        if (other.optBoolean("credentials_unavailable")) add("נדרש חיבור מחדש")
+                    }.joinToString(" · ")
+                    label to {
                         if (other.optBoolean("credentials_unavailable")) addBotDialog() else showChats(other)
                     }
                 } + ("הוסף בוט" to { addBotDialog() }))

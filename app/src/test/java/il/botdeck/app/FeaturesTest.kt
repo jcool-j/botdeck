@@ -407,6 +407,32 @@ class FeaturesTest {
         assertFalse(returnButton().isShown)
     })
 
+    @Test @Config(qualifiers = "en-rUS-w360dp-h520dp")
+    fun switcherShowsActiveBotAndResetsPositionEvenWithMatchingChatIds() = runScreen({ bot ->
+        val other = app.store.saveBot(JSONObject("""{"id":8,"first_name":"שני"}"""), "8:fixture")
+        for (owner in listOf(bot, other)) {
+            app.store.saveChats(owner.getLong("id"), (100..125).map {
+                JSONObject().put("id", it).put("first_name", "שיחה $it").put("type", "private")
+            })
+        }
+    }, {
+        try {
+            click("Fixture")
+            fun scroll() = views().filterIsInstance<ScrollView>().single()
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+            scroll().scrollTo(0, 550)
+            assertTrue(scroll().scrollY > 0)
+            views().first { it.contentDescription == "Fixture · החלפת בוט" }.performClick()
+            assertEquals("Fixture · הבוט הפעיל", dialog().listView.getItemAtPosition(0))
+            choose("שני")
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+            assertTrue(label("שני").isShown)
+            assertEquals(0, scroll().scrollY)
+        } finally {
+            app.store.removeBot(8)
+        }
+    })
+
     private fun searchFor(query: String) {
         click("Fixture")
         click("חיפוש במכשיר")
