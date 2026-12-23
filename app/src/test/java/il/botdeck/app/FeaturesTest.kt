@@ -368,6 +368,45 @@ class FeaturesTest {
         assertEquals(70, scroll().scrollY)
     })
 
+    private fun returnButton() = views().first { it.contentDescription == "חזרה להודעה שממנה קפצתם" }
+    private fun tapQuote() = views().last {
+        it.contentDescription?.startsWith("מעבר להודעת המקור") == true
+    }.performClick()
+
+    @Test @Config(qualifiers = "en-rUS-w360dp-h520dp")
+    fun quoteReturnSurvivesRotationAndClearsOnUseOrHistoryChange() = runScreen(::conversation, { controller ->
+        openConversation()
+        assertFalse(returnButton().isShown)
+        tapQuote()
+        assertTrue(returnButton().isShown)
+        controller.recreate()
+        activity = controller.get()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        assertTrue(returnButton().isShown)
+        returnButton().performClick()
+        val origin = label("הודעה 25 לדוגמה").parent as ReplyCell
+        assertNotNull(origin.foreground)
+        assertFalse(returnButton().isShown)
+        tapQuote()
+        assertTrue(returnButton().isShown)
+        app.store.deleteMessage(app.store.bots().single(), 22, 25)
+        activity.onChanged(7, 22, false)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        assertFalse(returnButton().isShown)
+        assertEquals(0, app.sends.get())
+    })
+
+    @Test fun quoteNavigationStaysLocalAndDoesNotLeakIntoANewChatSession() = runScreen(::conversation, {
+        searchFor("הודעה 25 לדוגמה")
+        choose("שיחה")
+        tapQuote()
+        assertTrue(returnButton().isShown)
+        assertEquals(0, app.accesses.get())
+        views().first { it.contentDescription == "חזרה" }.performClick()
+        click("שיחה")
+        assertFalse(returnButton().isShown)
+    })
+
     private fun searchFor(query: String) {
         click("Fixture")
         click("חיפוש במכשיר")

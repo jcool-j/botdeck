@@ -185,6 +185,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         setImageDrawable(if (kind == "back") TelegramBack(ink, resources.displayMetrics.density) else glyph(when (kind) {
             "add" -> if (currentBot == null) R.drawable.tg_outline_add_account else R.drawable.tg_filled_fab_compose_32
             "wallpaper" -> R.drawable.tg_msg_gallery
+            "return" -> R.drawable.tg_menu_reply
             "send" -> R.drawable.tg_send_plane_24
             "save" -> R.drawable.tg_ic_ab_done
             "attach" -> R.drawable.tg_msg_input_attach2
@@ -456,7 +457,24 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (isChat) {
             val frame = FrameLayout(this)
             frame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+            val owner = draft
+            val returnButton = iconButton("return", "חזרה להודעה שממנה קפצתם", TEAL, SURFACE) {
+                if (root === content) owner.returnMessageId?.let { id ->
+                    owner.returnMessageId = null
+                    showReturnButton(content)
+                    revealMessage(content, id)
+                }
+            }.apply {
+                tag = RETURN_BUTTON
+                elevation = dp(3).toFloat()
+                visibility = View.GONE
+            }
+            frame.addView(returnButton, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = dp(10); bottomMargin = dp(64)
+            })
             val bottom = iconButton("back", "חזרה לתחתית השיחה", INK, SURFACE) {
+                owner.returnMessageId = null
+                returnButton.visibility = View.GONE
                 scroll.smoothScrollTo(0, content.height)
             }.apply {
                 rotation = 90f
@@ -840,7 +858,22 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
-    private fun revealMessage(content: LinearLayout, id: Long) {
+    // Adapted from Telegram Android ChatActivity.onPageDownClicked / returnToMessageId.
+    // Keep the direct jump to the newest local message as a separate accessible action.
+    private fun showReturnButton(content: LinearLayout) {
+        val frame = content.parent.parent as FrameLayout
+        val button = frame.findViewWithTag<View>(RETURN_BUTTON) ?: return
+        val id = draft.returnMessageId
+        if (id == null || content.findViewWithTag<View>(id) == null) {
+            draft.returnMessageId = null
+            button.visibility = View.GONE
+        } else if (button.visibility != View.VISIBLE) {
+            button.visibility = View.VISIBLE
+            button.appear()
+        }
+    }
+
+    private fun revealMessage(content: LinearLayout, id: Long, fromId: Long = 0) {
         if (root !== content) return
         val target = if (id > 0) content.findViewWithTag<View>(id) else null
         if (target == null) {
@@ -848,6 +881,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             return
         }
         val scroll = content.parent as ScrollView
+        if (fromId > 0 && fromId != id) {
+            draft.returnMessageId = fromId
+            showReturnButton(content)
+        }
         val inset = ((scroll.height - target.height) / 2).coerceAtLeast(dp(8))
         scroll.smoothScrollTo(0, (target.top - inset).coerceAtLeast(0))
         val tint = bg(0x55229AF0, 16)
@@ -936,7 +973,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     compoundDrawablePadding = dp(7)
                     setPaddingRelative(dp(4), dp(3), dp(8), dp(3))
                     contentDescription = "מעבר להודעת המקור · $sender · $snippet"
-                    setOnClickListener { revealMessage(content, sourceId) }
+                    setOnClickListener { revealMessage(content, sourceId, m.optLong("id")) }
                     setOnLongClickListener { bubble.performLongClick() }
                 }, bubbleText())
             }
@@ -995,6 +1032,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
             content.addView(bubble)
         }
+        showReturnButton(content)
         scroll.post {
             if (root !== content) return@post
             val target = match
@@ -1422,6 +1460,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private companion object {
+        private const val RETURN_BUTTON = "return_to_reply"
         private const val GRADIENT_PRESETS = 9
     }
 
