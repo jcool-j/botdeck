@@ -17,6 +17,9 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.android.controller.ActivityController
+import java.time.Duration
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = OfflineApp::class)
@@ -28,13 +31,13 @@ class FeaturesTest {
         if (this@tree is ViewGroup) for (i in 0 until childCount) yieldAll(getChildAt(i).tree())
     }
 
-    private fun runScreen(setup: (JSONObject) -> Unit, check: () -> Unit) {
+    private fun runScreen(setup: (JSONObject) -> Unit, check: (ActivityController<MainActivity>) -> Unit) {
         val bot = app.store.saveBot(JSONObject("""{"id":7,"first_name":"Fixture"}"""), "7:fixture")
         setup(bot)
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         activity = controller.get()
         try {
-            check()
+            check(controller)
         } finally {
             app.store.removeBot(7)
             app.releaseSend.countDown()
@@ -76,20 +79,24 @@ class FeaturesTest {
         await { app.store.historyDays(7) == 7 }
     })
 
-    @Test fun offlineSearchOpensCaptionAndDocumentIsSharedOnlyAfterConfirmation() = runScreen({ bot ->
-        app.updates.saveMessage(bot, JSONObject("""{"message_id":4,"caption":"שָׁלוֹם",
-            "document":{"file_id":"fixture","file_name":"x.pdf","mime_type":"application/pdf"},
-            "chat":{"id":22,"type":"private","first_name":"Chat"}}"""))
-    }, {
+    private fun searchFor(query: String) {
         click("Fixture")
         click("חיפוש במכשיר")
         shadowOf(Looper.getMainLooper()).idle()
         val search = dialog()
         val input = search.window!!.decorView.tree().filterIsInstance<EditText>().single()
         assertEquals(View.LAYOUT_DIRECTION_RTL, input.layoutDirection)
-        input.setText("שלום")
+        input.setText(query)
         search.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
         await { dialog() !== search && dialog()?.isShowing == true }
+    }
+
+    @Test fun offlineSearchOpensCaptionAndDocumentIsSharedOnlyAfterConfirmation() = runScreen({ bot ->
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":4,"caption":"שָׁלוֹם",
+            "document":{"file_id":"fixture","file_name":"x.pdf","mime_type":"application/pdf"},
+            "chat":{"id":22,"type":"private","first_name":"Chat"}}"""))
+    }, {
+        searchFor("שלום")
         choose("Chat")
         assertTrue(label("שָׁלוֹם").isShown)
         assertEquals(0, app.accesses.get())
@@ -108,6 +115,44 @@ class FeaturesTest {
         assertFalse(open.data.toString().contains("fixture"))
         assertEquals(1, app.downloads.get())
     })
+
+    @Test fun searchKeepsMatchedTopicAndHighlightThroughRotationAndUpdates() {
+        val forum = JSONObject("""{"id":-100,"type":"supergroup","title":"Forum","is_forum":true}""")
+        val message = { id: Int, topic: Int, text: String -> JSONObject().put("chat", forum)
+            .put("message_id", id).put("message_thread_id", topic).put("is_topic_message", true).put("text", text) }
+        runScreen({ bot ->
+            app.updates.saveMessage(bot, message(4, 10, "הודעה שמורה"))
+            app.updates.saveMessage(bot, message(5, 20, "נושא אחר"))
+        }, { controller ->
+            assertTrue(app.polling.await(5, TimeUnit.SECONDS))
+            searchFor("הודעה שמורה")
+            choose("Forum")
+            fun assertLocalMatch() {
+                val matchedBubble = label("הודעה שמורה").parent as View
+                assertTrue(matchedBubble.isActivated)
+                assertTrue(label("תצוגה מקומית").isShown)
+                assertFalse(views().filterIsInstance<TextView>().any { it.text == "נושא אחר" })
+                assertEquals(0, app.accesses.get())
+            }
+            assertLocalMatch()
+            controller.recreate()
+            activity = controller.get()
+            assertLocalMatch()
+
+            val bot = app.store.bots().single()
+            app.updates.saveMessage(bot, message(6, 10, "עדכון חדש"))
+            activity.onChanged(7, -100, roleChanged = true)
+            activity.onConnection(bot.getString("credential_revision"), PollStatus(Connection.ONLINE))
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+            assertTrue(label("עדכון חדש").isShown)
+            assertLocalMatch()
+
+            click("רענן")
+            await { views().filterIsInstance<EditText>().single().isEnabled }
+            assertEquals(1, app.accesses.get())
+            assertTrue((label("הודעה שמורה").parent as View).isActivated)
+        })
+    }
 
     @Test fun selectedTopicFiltersMessagesAndRoutesTheSend() = runScreen({ bot ->
         for ((id, name) in listOf(10 to "צוות", 20 to "פניות")) {
