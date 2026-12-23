@@ -49,8 +49,13 @@ jobs:
           path: unsigned
       - name: Prepare Android signing tools
         run: |
-          sdkmanager 'build-tools;34.0.0'
-          echo "$ANDROID_HOME/build-tools/34.0.0" >> "$GITHUB_PATH"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          tools_dir="$sdk_root/build-tools/34.0.0"
+          if [[ ! -x "$tools_dir/apksigner" || ! -x "$tools_dir/zipalign" ]]; then
+            "$sdk_root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk_root" 'build-tools;34.0.0'
+          fi
+          test -x "$tools_dir/apksigner" && test -x "$tools_dir/zipalign" || exit 1
+          echo "$tools_dir" >> "$GITHUB_PATH"
       - name: Align, sign and verify the APK
         shell: bash
         env:
