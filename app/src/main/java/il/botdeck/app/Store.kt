@@ -1,13 +1,45 @@
 package il.botdeck.app
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+private val chatFields = listOf("id", "type", "title", "first_name", "last_name", "username", "bot_blocked", "last_seen")
+
+/** Never cache ChatFullInfo, which can include an invite link, bio, location and pinned message. */
+internal fun chatSummary(chat: JSONObject): JSONObject = JSONObject().apply {
+    chatFields.forEach { key -> if (!chat.isNull(key)) put(key, chat.get(key)) }
+}
+
 /** Local bot identities, encrypted credentials, discovered chats, messages and join requests. */
-class Store internal constructor(ctx: Context, private val tokenCipher: BotTokenCipher = GcmBotTokenCipher()) {
+class Store internal constructor(
+    ctx: Context,
+    private val tokenCipher: BotTokenCipher = GcmBotTokenCipher(),
+    private val clock: () -> PollTime = { PollTime(System.currentTimeMillis(), SystemClock.elapsedRealtime()) },
+    private val persistUpdate: (SharedPreferences.Editor) -> Boolean = { it.commit() }
+) {
     private val prefs = ctx.getSharedPreferences("botdeck", Context.MODE_PRIVATE)
+
+    init {
+        // Compact legacy chat records once, without rewriting a malformed list as an empty one.
+        if (!prefs.getBoolean("compact_chats_v1", false)) {
+            val editor = prefs.edit()
+            prefs.all.forEach { (key, value) ->
+                if (key.startsWith("chats_") && value is String) {
+                    val chats = try { JSONArray(value) } catch (_: Exception) { return@forEach }
+                    val compact = JSONArray()
+                    for (i in 0 until chats.length()) {
+                        compact.put(chatSummary(chats.optJSONObject(i) ?: return@forEach))
+                    }
+                    editor.putString(key, compact.toString())
+                }
+            }
+            editor.putBoolean("compact_chats_v1", true).apply()
+        }
+    }
 
     /** Migrate atomically: if encryption fails no stored records are discarded or edited. */
     @Synchronized fun migrateLegacyTokens(): Boolean {
@@ -49,6 +81,20 @@ class Store internal constructor(ctx: Context, private val tokenCipher: BotToken
     @Synchronized fun isCurrentCredential(botId: Long, revision: String) = revision.isNotEmpty() &&
         readList("bots").any { it.optLong("id") == botId && it.optString("credential_revision") == revision }
 
+    fun isCurrent(bot: JSONObject) = isCurrentCredential(bot.optLong("id"), bot.optString("credential_revision"))
+
+    @Synchronized fun hideChat(bot: JSONObject, chatId: Long) {
+        if (!isCurrent(bot)) return
+        val id = bot.getLong("id")
+        saveChats(id, chats(id).filter { it.optLong("id") != chatId })
+    }
+
+    @Synchronized fun deleteMessage(bot: JSONObject, chatId: Long, messageId: Long) {
+        if (!isCurrent(bot)) return
+        val id = bot.getLong("id")
+        saveMessages(id, chatId, messages(id, chatId).filter { it.optLong("id") != messageId })
+    }
+
     @Synchronized fun chats(botId: Long): MutableList<JSONObject> = readList("chats_$botId")
     @Synchronized fun saveChats(botId: Long, list: List<JSONObject>) = writeList("chats_$botId", list)
 
@@ -57,27 +103,81 @@ class Store internal constructor(ctx: Context, private val tokenCipher: BotToken
         writeList("msgs_${botId}_$chatId", list.takeLast(500))
 
     @Synchronized fun joinRequests(botId: Long, chatId: Long): List<JSONObject> = readList("joins_${botId}_$chatId")
-    @Synchronized fun addJoinRequest(botId: Long, chatId: Long, request: JSONObject) {
+    @Synchronized fun addJoinRequest(bot: JSONObject, chatId: Long, request: JSONObject) {
+        if (!isCurrent(bot)) return
+        val botId = bot.getLong("id")
         val key = "joins_${botId}_$chatId"
         val old = readList(key)
         val uid = request.optLong("user_id")
         if (uid <= 0 || old.any { it.optLong("user_id") == uid && it.optLong("date") > request.optLong("date") }) return
         val next = (old.filter { it.optLong("user_id") != uid } + request)
             .sortedByDescending { it.optLong("date") }.take(200)
-        check(prefs.edit().putString(key, JSONArray(next).toString()).commit()) { "לא ניתן לשמור בקשת הצטרפות" }
+        writeList(key, next)
     }
-    @Synchronized fun removeJoinRequest(botId: Long, chatId: Long, userId: Long, date: Long) {
+    @Synchronized fun removeJoinRequest(bot: JSONObject, chatId: Long, userId: Long, date: Long) {
+        if (!isCurrent(bot)) return
+        val botId = bot.getLong("id")
         val key = "joins_${botId}_$chatId"
         val next = readList(key).filter { it.optLong("user_id") != userId || it.optLong("date") != date }
         check(prefs.edit().putString(key, JSONArray(next).toString()).commit()) { "לא ניתן לעדכן את תור הבקשות" }
     }
 
-    @Synchronized fun offset(botId: Long): Long = prefs.getLong("offset_$botId", 0)
-    @Synchronized fun setOffset(botId: Long, value: Long) { prefs.edit().putLong("offset_$botId", value).apply() }
+    // Accessed only under the Store lock. One update and its cursor share one disk commit.
+    private var staged: MutableMap<String, String>? = null
+
+    @Synchronized internal fun nextOffset(bot: JSONObject): Long? {
+        check(isCurrent(bot))
+        val id = bot.getLong("id")
+        if (!prefs.contains("offset_$id")) return null
+        val last = prefs.getLong("offset_$id", -1)
+        val handled = PollTime(prefs.getLong("offset_time_$id", 0), prefs.getLong("offset_elapsed_$id", -1))
+        if (last in 0 until Long.MAX_VALUE && handled.freshAt(clock())) return last + 1
+
+        // A later clock correction must not resurrect an expired or legacy cursor.
+        check(clearCursor(id).commit())
+        return null
+    }
+
+    private fun clearCursor(id: Long) = prefs.edit().remove("offset_$id")
+        .remove("offset_time_$id").remove("offset_elapsed_$id")
+
+    @Synchronized internal fun recordUpdate(bot: JSONObject, updateId: Long, handle: () -> Unit): Boolean {
+        if (!isCurrent(bot)) return false
+        val id = bot.getLong("id")
+        val writes = mutableMapOf<String, String>()
+        check(staged == null)
+        staged = writes
+        try {
+            handle()
+        } finally {
+            staged = null
+        }
+        val now = clock()
+        val edit = prefs.edit().putLong("offset_$id", updateId)
+            .putLong("offset_time_$id", now.wall).putLong("offset_elapsed_$id", now.elapsed)
+        // SharedPreferences publishes in-memory changes even if commit returns false.
+        val undo = clearCursor(id)
+        if (prefs.contains("offset_$id")) {
+            undo.putLong("offset_$id", prefs.getLong("offset_$id", -1))
+                .putLong("offset_time_$id", prefs.getLong("offset_time_$id", 0))
+                .putLong("offset_elapsed_$id", prefs.getLong("offset_elapsed_$id", -1))
+        }
+        writes.forEach { (key, value) ->
+            undo.putString(key, prefs.getString(key, null))
+            edit.putString(key, value)
+        }
+        try {
+            check(persistUpdate(edit)) { "לא ניתן לשמור את העדכון" }
+        } catch (e: Exception) {
+            undo.apply()
+            throw e
+        }
+        return true
+    }
 
     @Synchronized fun removeBot(botId: Long) {
-        val editor = prefs.edit().putString("bots", JSONArray(readList("bots").filter { it.optLong("id") != botId }).toString())
-        prefs.all.keys.filter { it == "chats_$botId" || it == "offset_$botId" ||
+        val editor = clearCursor(botId).putString("bots", JSONArray(readList("bots").filter { it.optLong("id") != botId }).toString())
+        prefs.all.keys.filter { it == "chats_$botId" ||
             it.startsWith("msgs_${botId}_") || it.startsWith("joins_${botId}_") }.forEach { editor.remove(it) }
         check(editor.commit()) { "לא ניתן להסיר את הבוט" }
     }
@@ -88,6 +188,20 @@ class Store internal constructor(ctx: Context, private val tokenCipher: BotToken
         return MutableList(arr.length()) { arr.optJSONObject(it) ?: JSONObject() }
     }
     private fun writeList(key: String, list: List<JSONObject>) {
-        prefs.edit().putString(key, JSONArray(list).toString()).apply()
+        val value = JSONArray(list).toString()
+        val pending = staged
+        if (pending != null) pending[key] = value else prefs.edit().putString(key, value).apply()
+    }
+}
+
+// Telegram may restart update IDs at a random number after a week of inactivity.
+// Use a shorter horizon and reject wall-clock jumps relative to elapsed realtime.
+internal data class PollTime(val wall: Long, val elapsed: Long) {
+    fun freshAt(now: PollTime): Boolean {
+        if (wall <= 0 || elapsed < 0 || now.wall < wall || now.elapsed < elapsed) return false
+        val age = now.wall - wall
+        val uptime = now.elapsed - elapsed
+        val day = 24L * 60 * 60 * 1000
+        return age < day && uptime < day && kotlin.math.abs(age - uptime) <= 60_000L
     }
 }

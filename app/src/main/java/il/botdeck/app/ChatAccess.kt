@@ -6,7 +6,7 @@ internal enum class BotRole { OWNER, ADMIN, MEMBER, RESTRICTED, LEFT, UNKNOWN }
 internal enum class ChatOp { INFO, TITLE, INVITE, BAN, UNBAN, RESTRICT, PROMOTE, PIN, LEAVE }
 internal enum class SendKind(val permission: String) {
     TEXT("can_send_messages"), PHOTO("can_send_photos"), DOCUMENT("can_send_documents"),
-    VIDEO("can_send_videos"), AUDIO("can_send_audios"), VOICE("can_send_voice_notes"),
+    VIDEO("can_send_videos"), VIDEO_NOTE("can_send_video_notes"), AUDIO("can_send_audios"), VOICE("can_send_voice_notes"),
     POLL("can_send_polls"), OTHER("can_send_other_messages"), REACTION("can_react_to_messages")
 }
 internal data class ChatAccess(
