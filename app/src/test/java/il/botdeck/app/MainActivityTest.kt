@@ -1,0 +1,111 @@
+package il.botdeck.app
+
+import android.app.AlertDialog
+import android.content.Context
+import android.os.Looper
+import android.text.InputType
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.TextView
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAlertDialog
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+class OfflineApp : BotDeckApp() {
+    override val store by lazy {
+        Store(this, object : BotTokenCipher {
+            override fun encrypt(botId: Long, token: String) = "fixture-box"
+            override fun decrypt(botId: Long, box: String) = "7:fixture"
+        })
+    }
+    val polls = AtomicInteger()
+    val polling = CountDownLatch(1)
+    val releasePoll = CountDownLatch(1)
+
+    override fun client(token: String) = TelegramApi(token) { target ->
+        object : HttpURLConnection(target) {
+            override fun connect() = Unit
+            override fun usingProxy() = false
+            override fun disconnect() = Unit
+            override fun getResponseCode() = 200
+            override fun getOutputStream() = ByteArrayOutputStream()
+            override fun getInputStream() = when (target.path.substringAfterLast('/')) {
+                "getUpdates" -> {
+                    polls.incrementAndGet()
+                    polling.countDown()
+                    releasePoll.await(15, TimeUnit.SECONDS)
+                    """{"ok":true,"result":[{"update_id":15,"message":{"message_id":9,"chat":{"id":22},"text":"late"}}]}"""
+                }
+                "getChat" -> """{"ok":true,"result":{"id":22,"type":"private"}}"""
+                else -> error("Unexpected request")
+            }.byteInputStream()
+        }
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = OfflineApp::class)
+class MainActivityTest {
+    private fun View.tree(): Sequence<View> = sequence {
+        yield(this@tree)
+        if (this@tree is ViewGroup) for (i in 0 until childCount) yieldAll(getChildAt(i).tree())
+    }
+
+    @Test fun launcherOpensRtlAddBotFormAndRejectsInvalidInput() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val views = controller.get().window.decorView.tree()
+        val add = views.first { it.contentDescription == "הוסף בוט" }
+        assertEquals(View.LAYOUT_DIRECTION_RTL, add.layoutDirection)
+        add.performClick()
+        val dialog = ShadowAlertDialog.getLatestAlertDialog()
+        val input = dialog.window!!.decorView.tree().filterIsInstance<EditText>().single()
+        assertEquals(InputType.TYPE_TEXT_VARIATION_PASSWORD, input.inputType and InputType.TYPE_MASK_VARIATION)
+        assertEquals(View.IMPORTANT_FOR_AUTOFILL_NO, input.importantForAutofill)
+        input.setText("invalid")
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue((controller.get().application as OfflineApp).store.bots().isEmpty())
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun recreationUsesOnePollerAndLateWritesCannotRestoreDeletedHistory() {
+        val app = RuntimeEnvironment.getApplication() as OfflineApp
+        val prefs = app.getSharedPreferences("botdeck", Context.MODE_PRIVATE)
+        prefs.edit().putString("chats_7", """[{"id":22,"type":"private","first_name":"Chat","invite_link":"secret"}]""").commit()
+        val bot = app.store.saveBot(JSONObject("""{"id":7,"first_name":"Fixture","username":"fixture"}"""), "7:fixture")
+        assertFalse(prefs.getString("chats_7", "")!!.contains("secret"))
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        try {
+            assertTrue(app.polling.await(5, TimeUnit.SECONDS))
+            controller.recreate()
+            val views = controller.get().window.decorView.tree()
+            assertTrue(views.filterIsInstance<TextView>().any { it.text.toString() == "Fixture" })
+            assertEquals(1, app.polls.get())
+            app.store.removeBot(7)
+            app.updates.saveMessage(bot, JSONObject("""{"message_id":2,"chat":{"id":22},"text":"late"}"""))
+            app.store.advanceOffset(bot, 8)
+            app.store.addJoinRequest(bot, 22, JSONObject().put("user_id", 3))
+            assertTrue(app.store.chats(7).isEmpty())
+            assertTrue(app.store.messages(7, 22).isEmpty())
+            assertTrue(app.store.joinRequests(7, 22).isEmpty())
+            assertEquals(-1L, app.store.offset(7))
+        } finally {
+            app.store.removeBot(7)
+            app.releasePoll.countDown()
+            controller.pause().stop().destroy()
+        }
+    }
+}

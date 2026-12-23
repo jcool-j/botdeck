@@ -31,7 +31,9 @@ import java.util.Date
 import java.util.Locale
 import kotlin.concurrent.thread
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), BotDeckApp.Listener {
+    private val app get() = application as BotDeckApp
+    private val updates get() = app.updates
     private lateinit var store: Store
     private lateinit var wallpapers: WallpaperStore
     private var pendingWallpaper: WallpaperChat? = null
@@ -47,7 +49,6 @@ class MainActivity : Activity() {
     private var editing: JSONObject? = null
     private var parseMode: String? = null
     private var silent = false
-    private val polling = mutableSetOf<Pair<Long, String>>()
     private val accessByChat = mutableMapOf<Pair<Long, Long>, ChatAccess>() // UI thread only
     private fun accessKey(bot: JSONObject, chat: JSONObject) = bot.optLong("id") to chat.optLong("id")
     private fun keysTrue(json: JSONObject) = json.keys().asSequence().filter { json.optBoolean(it) }.toSet()
@@ -68,7 +69,10 @@ class MainActivity : Activity() {
         val reactions = full.optJSONArray("available_reactions")?.let { values ->
             (0 until values.length()).mapNotNull { values.optJSONObject(it)?.optString("emoji") }.filter { it.isNotEmpty() }.toSet()
         }
-        return ChatAccess(kind, role, keysTrue(self), full.optJSONObject("permissions")?.let(::keysTrue),
+        return ChatAccess(kind, role, keysTrue(self), full.optJSONObject("permissions")?.let { permissions ->
+                if (!permissions.has("can_react_to_messages") && permissions.optBoolean("can_send_messages"))
+                    keysTrue(permissions) + "can_react_to_messages" else keysTrue(permissions)
+            },
             self.optBoolean("is_member"), chat.optBoolean("bot_blocked"), full.optBoolean("has_protected_content"),
             reactions, full.optBoolean("is_direct_messages"))
     }
@@ -88,8 +92,8 @@ class MainActivity : Activity() {
                 toast("לא ניתן לאמת את הרשאות הבוט. פעולות הדורשות הרשאה לא יוצגו.")
                 ChatAccess(ChatKind.UNKNOWN)
             }
-            ui.post {
-                if (currentBot?.optLong("id") == screenBot && currentChat?.optLong("id") == screenChat) show(access)
+            post {
+                if (store.isCurrent(bot) && currentBot?.optLong("id") == screenBot && currentChat?.optLong("id") == screenChat) show(access)
             }
             null
         }
@@ -187,12 +191,15 @@ class MainActivity : Activity() {
         window.statusBarColor = BAR
         window.navigationBarColor = SURFACE
         window.decorView.systemUiVisibility = if (dark) 0 else View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-        store = Store(this)
-        wallpapers = WallpaperStore(this)
+        store = app.store
+        wallpapers = app.wallpapers
+        app.listener = this
         val migrated = store.migrateLegacyTokens()
         val bots = store.bots()
-        bots.forEach { startPolling(it) }
-        val restoreBot = savedInstanceState?.getLong("active_bot")?.let { id -> bots.find { it.optLong("id") == id } }
+        bots.forEach { updates.startPolling(it) }
+        val restoreBot = savedInstanceState?.getLong("active_bot")?.let { id ->
+            bots.find { it.optLong("id") == id && !it.optBoolean("credentials_unavailable") }
+        }
         val restoreChat = savedInstanceState?.getLong("active_chat")?.let { id ->
             restoreBot?.let { store.chats(it.optLong("id")).find { chat -> chat.optLong("id") == id } }
         }
@@ -210,6 +217,40 @@ class MainActivity : Activity() {
         outState.putBundle("upload", pendingUpload)
         outState.putBoolean("wallpaper_gallery_open", pendingWallpaper != null)
     }
+
+    override fun onDestroy() {
+        if (app.listener === this) app.listener = null
+        ui.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    private fun post(action: () -> Unit) = ui.post {
+        if (!isFinishing && !isDestroyed) action()
+    }
+
+    override fun onNotice(message: String) {
+        if (hasWindowFocus()) toast(message)
+    }
+
+    private val refresh = Runnable {
+        val bot = currentBot ?: return@Runnable
+        val chat = currentChat
+        if (chat == null) showChats(bot) else showChat(bot, chat, keepScroll = true)
+    }
+
+    override fun onChanged(botId: Long, chatId: Long, roleChanged: Boolean) {
+        if (roleChanged) accessByChat.remove(botId to chatId)
+        val bot = currentBot?.takeIf { it.optLong("id") == botId } ?: return
+        val chat = currentChat
+        if (chat != null && chat.optLong("id") != chatId) return
+        if (roleChanged && chat != null) loadComposerAccess(bot, chat)
+        // Collapse bursts of updates into a single render without delaying later batches.
+        if (!refreshPending) {
+            refreshPending = true
+            ui.postDelayed({ refreshPending = false; refresh.run() }, 100)
+        }
+    }
+    private var refreshPending = false
 
     // ---------- helpers ----------
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -329,12 +370,8 @@ class MainActivity : Activity() {
         addView(View(this@MainActivity).apply { setBackgroundColor(LINE) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply { marginStart = dp(78) })
     }
-    private fun toast(msg: String) = ui.post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-    private fun api(bot: JSONObject): TelegramApi {
-        val token = bot.optString("token")
-        if (token.isBlank()) throw ApiException("הטוקן לא זמין. חבר את הבוט מחדש דרך מסך הבוטים.")
-        return TelegramApi(token)
-    }
+    private fun toast(msg: String) = post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+    private fun api(bot: JSONObject) = updates.api(bot)
     private fun bgTask(work: () -> String?) {
         thread {
             try { work()?.let { toast(it) } }
@@ -363,20 +400,10 @@ class MainActivity : Activity() {
     }
     private fun fmtDate(sec: Long): String =
         if (sec == 0L) "" else SimpleDateFormat("dd/MM HH:mm", Locale("he")).format(Date(sec * 1000))
-    private fun chatTitle(c: JSONObject): String =
-        c.optString("title").ifEmpty {
-            listOf(c.optString("first_name"), c.optString("last_name")).filter { it.isNotEmpty() }
-                .joinToString(" ").ifEmpty { c.optString("username").ifEmpty { "צ'אט ${c.optLong("id")}" } }
-        }
-    private fun userName(u: JSONObject?): String {
-        if (u == null) return ""
-        return listOf(u.optString("first_name"), u.optString("last_name")).filter { it.isNotEmpty() }
-            .joinToString(" ").ifEmpty { u.optString("username") }
-    }
-
     // ---------- bots screen ----------
     private fun showBots() {
-        currentBot = null; currentChat = null
+        currentBot = null; currentChat = null; activeComposer = null
+        replyTo = null; editing = null
         val content = screen("BotDeck", actions = listOf("＋ הוסף בוט" to { addBotDialog() }), subtitle = "הבוטים שלי")
         val bots = store.bots()
         if (bots.isEmpty()) {
@@ -407,199 +434,20 @@ class MainActivity : Activity() {
                 toast("הטוקן אינו בפורמט של BotFather"); return@dialog
             }
             bgTask {
-                val me = TelegramApi(token).callObj("getMe")
+                val me = app.client(token).callObj("getMe")
                 val bot = try { store.saveBot(me, token) } catch (_: Exception) {
                     throw ApiException("המכשיר לא הצליח לשמור את הטוקן בצורה מוצפנת")
                 }
-                startPolling(bot)
-                ui.post { showBots() }
+                updates.startPolling(bot)
+                post { if (currentBot == null || currentBot?.optLong("id") == bot.optLong("id")) showBots() }
                 "הבוט @${me.optString("username")} חובר ✅"
-            }
-        }
-    }
-
-    // ---------- polling ----------
-    private fun startPolling(bot: JSONObject) {
-        val botId = bot.optLong("id")
-        val revision = bot.optString("credential_revision")
-        if (bot.optString("token").isBlank() || revision.isBlank()) return
-        val pollKey = botId to revision
-        synchronized(polling) { if (!polling.add(pollKey)) return }
-        thread {
-            val api = api(bot)
-            try { while (store.isCurrentCredential(botId, revision)) {
-                try {
-                    val params = JSONObject()
-                        .put("offset", store.offset(botId) + 1)
-                        .put("timeout", 25)
-                        .put("allowed_updates", JSONArray(listOf(
-                            "message", "edited_message", "channel_post", "edited_channel_post",
-                            "callback_query", "inline_query", "my_chat_member", "chat_member",
-                            "chat_join_request", "poll_answer", "message_reaction")))
-                    val updates = api.callArr("getUpdates", params)
-                    for (i in 0 until updates.length()) {
-                        val u = updates.optJSONObject(i) ?: continue
-                        if (!store.isCurrentCredential(botId, revision)) break
-                        handleUpdate(bot, u)
-                        store.setOffset(botId, u.optLong("update_id"))
-                    }
-                } catch (e: Exception) {
-                    if ((e.message ?: "").contains("webhook", true))
-                        toast("⚠️ לבוט @${bot.optString("username")} יש webhook פעיל, אי אפשר למשוך עדכונים. מחק אותו מניהול הבוט.")
-                    Thread.sleep(5000)
-                }
-            } } finally { synchronized(polling) { polling.remove(pollKey) } }
-        }
-    }
-
-    private fun rememberChat(bot: JSONObject, chat: JSONObject?) {
-        if (chat == null || chat.optLong("id") == 0L) return
-        val botId = bot.optLong("id")
-        val chats = store.chats(botId)
-        val idx = chats.indexOfFirst { it.optLong("id") == chat.optLong("id") }
-        val merged = if (idx >= 0) chats[idx] else JSONObject()
-        chat.keys().forEach { merged.put(it, chat.opt(it)) }
-        merged.put("last_seen", System.currentTimeMillis() / 1000)
-        if (idx >= 0) chats[idx] = merged else chats.add(merged)
-        store.saveChats(botId, chats.sortedByDescending { it.optLong("last_seen") })
-    }
-
-    private fun saveMessage(bot: JSONObject, msg: JSONObject, outgoing: Boolean = false, edited: Boolean = false) {
-        val chat = msg.optJSONObject("chat") ?: return
-        rememberChat(bot, chat)
-        val botId = bot.optLong("id"); val chatId = chat.optLong("id")
-        val msgs = store.messages(botId, chatId)
-        val rec = JSONObject()
-            .put("id", msg.optLong("message_id"))
-            .put("from", userName(msg.optJSONObject("from")).ifEmpty { chatTitle(chat) })
-            .put("from_id", msg.optJSONObject("from")?.optLong("id") ?: 0)
-            .put("date", msg.optLong("date"))
-            .put("outgoing", outgoing || msg.optJSONObject("from")?.optLong("id") == botId)
-            .put("dice", msg.has("dice"))
-            .put("send_kind", when {
-                msg.has("photo") -> SendKind.PHOTO; msg.has("document") -> SendKind.DOCUMENT
-                msg.has("video") || msg.has("video_note") -> SendKind.VIDEO
-                msg.has("audio") -> SendKind.AUDIO; msg.has("voice") -> SendKind.VOICE
-                msg.has("poll") -> SendKind.POLL
-                listOf("animation", "sticker", "game", "dice").any { msg.has(it) } -> SendKind.OTHER
-                else -> SendKind.TEXT
-            }.name)
-            .put("service", serviceFields.any { msg.has(it) })
-            .put("protected", msg.optBoolean("has_protected_content"))
-            .put("undeletable", listOf("supergroup_chat_created", "channel_chat_created", "forum_topic_created").any { msg.has(it) })
-            .put("text", describeMessage(msg))
-            .put("raw_text", msg.optString("text"))
-            .put("reply_to", msg.optJSONObject("reply_to_message")?.optLong("message_id") ?: 0)
-        val idx = msgs.indexOfFirst { it.optLong("id") == rec.optLong("id") && it.optLong("id") != 0L }
-        if (idx >= 0) {
-            if (msgs[idx].optBoolean("outgoing")) rec.put("outgoing", true)
-            msgs[idx] = rec
-        } else msgs.add(rec)
-        store.saveMessages(botId, chatId, msgs)
-        ui.post {
-            if (currentBot?.optLong("id") == botId) {
-                if (currentChat?.optLong("id") == chatId) showChat(bot, currentChat!!, keepScroll = true)
-                else if (currentChat == null) showChats(bot)
-            }
-        }
-        if (edited) { /* already refreshed */ }
-    }
-
-    private val serviceFields = setOf("new_chat_members", "left_chat_member", "new_chat_title", "new_chat_photo",
-        "delete_chat_photo", "group_chat_created", "supergroup_chat_created", "channel_chat_created",
-        "forum_topic_created", "forum_topic_edited", "forum_topic_closed", "forum_topic_reopened",
-        "pinned_message", "message_auto_delete_timer_changed", "migrate_to_chat_id", "migrate_from_chat_id")
-
-    private fun describeMessage(m: JSONObject): String {
-        val parts = mutableListOf<String>()
-        if (m.has("text")) parts.add(m.optString("text"))
-        if (m.has("caption")) parts.add(m.optString("caption"))
-        val kinds = mapOf(
-            "photo" to "🖼 תמונה", "document" to "📎 קובץ: ${m.optJSONObject("document")?.optString("file_name")}",
-            "video" to "🎬 וידאו", "voice" to "🎤 הודעה קולית", "audio" to "🎵 אודיו",
-            "sticker" to "🏷 מדבקה ${m.optJSONObject("sticker")?.optString("emoji")}",
-            "animation" to "🎞 GIF", "video_note" to "⭕ וידאו עגול",
-            "location" to "📍 מיקום", "contact" to "👤 איש קשר: ${m.optJSONObject("contact")?.optString("first_name")}",
-            "poll" to "📊 סקר: ${m.optJSONObject("poll")?.optString("question")}",
-            "dice" to "🎲 ${m.optJSONObject("dice")?.optString("emoji")} יצא ${m.optJSONObject("dice")?.optInt("value")}",
-            "new_chat_members" to "➕ הצטרפו לצ'אט", "left_chat_member" to "➖ עזב את הצ'אט",
-            "new_chat_title" to "✏️ כותרת חדשה: ${m.optString("new_chat_title")}",
-            "pinned_message" to "📌 הודעה הוצמדה", "game" to "🎮 משחק", "venue" to "🏠 מקום",
-            "invoice" to "🧾 חשבונית", "successful_payment" to "💳 תשלום בוצע")
-        kinds.forEach { (k, label) -> if (m.has(k)) parts.add(label) }
-        return parts.filter { it.isNotBlank() }.joinToString("\n").ifEmpty { "(הודעה)" }
-    }
-
-    private fun handleUpdate(bot: JSONObject, u: JSONObject) {
-        when {
-            u.has("message") -> saveMessage(bot, u.optJSONObject("message")!!)
-            u.has("edited_message") -> saveMessage(bot, u.optJSONObject("edited_message")!!, edited = true)
-            u.has("channel_post") -> saveMessage(bot, u.optJSONObject("channel_post")!!)
-            u.has("edited_channel_post") -> saveMessage(bot, u.optJSONObject("edited_channel_post")!!, edited = true)
-            u.has("my_chat_member") -> {
-                val cm = u.optJSONObject("my_chat_member")!!
-                val updatedChat = cm.optJSONObject("chat") ?: return
-                if (updatedChat.optString("type") == "private") {
-                    val status = cm.optJSONObject("new_chat_member")?.optString("status")
-                    updatedChat.put("bot_blocked", status in setOf("left", "kicked"))
-                }
-                rememberChat(bot, updatedChat)
-                ui.post {
-                    val key = accessKey(bot, updatedChat)
-                    accessByChat.remove(key)
-                    if (currentChat?.optLong("id") == key.second && currentBot?.optLong("id") == key.first)
-                        loadComposerAccess(bot, updatedChat)
-                }
-                toast("ℹ️ סטטוס הבוט בצ'אט ${chatTitle(cm.optJSONObject("chat") ?: JSONObject())}: " +
-                    (cm.optJSONObject("new_chat_member")?.optString("status") ?: ""))
-                ui.post { if (currentBot?.optLong("id") == bot.optLong("id") && currentChat == null) showChats(bot) }
-            }
-            u.has("callback_query") -> {
-                val cq = u.optJSONObject("callback_query")!!
-                val msg = cq.optJSONObject("message")
-                if (msg != null) {
-                    val fake = JSONObject(msg.toString())
-                        .put("text", "🔘 ${userName(cq.optJSONObject("from"))} לחץ: ${cq.optString("data")}")
-                        .put("message_id", 0)
-                    saveMessage(bot, fake)
-                }
-                // אישור אוטומטי כדי שהכפתור לא יסתובב
-                try { api(bot).callBool("answerCallbackQuery", JSONObject().put("callback_query_id", cq.optString("id"))) }
-                catch (_: Exception) {}
-            }
-            u.has("chat_join_request") -> {
-                val r = u.optJSONObject("chat_join_request")!!
-                val chat = r.optJSONObject("chat") ?: return
-                val requester = r.optJSONObject("from") ?: return
-                if (chat.optLong("id") == 0L || requester.optLong("id") <= 0) return
-                rememberChat(bot, chat)
-                val req = JSONObject().put("user_id", requester.optLong("id"))
-                    .put("name", userName(requester)).put("username", requester.optString("username"))
-                    .put("date", r.optLong("date"))
-                store.addJoinRequest(bot.optLong("id"), chat.optLong("id"), req)
-                toast("בקשת הצטרפות חדשה לצ'אט ${chatTitle(chat)}")
-                ui.post { if (currentChat == null && currentBot?.optLong("id") == bot.optLong("id")) showChats(bot) }
-            }
-            u.has("inline_query") -> {
-                val q = u.optJSONObject("inline_query")!!
-                try {
-                    val results = JSONArray().put(JSONObject()
-                        .put("type", "article").put("id", "1")
-                        .put("title", "שליחת הטקסט")
-                        .put("input_message_content", JSONObject().put("message_text", q.optString("query").ifEmpty { "שלום!" })))
-                    api(bot).callBool("answerInlineQuery", JSONObject()
-                        .put("inline_query_id", q.optString("id")).put("results", results).put("cache_time", 0))
-                } catch (_: Exception) {}
-            }
-            u.has("poll_answer") -> {
-                val p = u.optJSONObject("poll_answer")!!
-                toast("📊 ${userName(p.optJSONObject("user"))} הצביע בסקר")
             }
         }
     }
 
     // ---------- chats screen ----------
     private fun showChats(bot: JSONObject) {
+        activeComposer = null
         currentBot = bot; currentChat = null; replyTo = null; editing = null
         val content = screen(bot.optString("name"), back = { showBots() },
             actions = listOf("＋ הוסף צ'אט" to { addChatDialog(bot) }, "ניהול הבוט" to { botActions(bot) }),
@@ -624,8 +472,8 @@ class MainActivity : Activity() {
             val v = idIn.text.toString().trim(); if (v.isEmpty()) return@dialog
             bgTask {
                 val chat = api(bot).callObj("getChat", JSONObject().put("chat_id", v))
-                rememberChat(bot, chat)
-                ui.post { showChats(bot) }
+                updates.rememberChat(bot, chat)
+                post { if (currentBot === bot && currentChat == null && store.isCurrent(bot)) showChats(bot) }
                 "הצ'אט ${chatTitle(chat)} נוסף ✅"
             }
         }
@@ -642,7 +490,7 @@ class MainActivity : Activity() {
         if (key !in accessByChat) composer?.invoke(ChatAccess(ChatKind.UNKNOWN))
         thread {
             val access = try { accessNow(bot, chat) } catch (_: Exception) { ChatAccess(ChatKind.UNKNOWN) }
-            ui.post {
+            post {
                 if (request == accessRequest && activeComposer === composer && currentChat?.optLong("id") == key.second && currentBot?.optLong("id") == key.first) {
                     accessByChat[key] = access
                     composer?.invoke(access)
@@ -762,7 +610,7 @@ class MainActivity : Activity() {
         outer.addView(bar)
         activeComposer = { access ->
             val canText = access.canSend(SendKind.TEXT)
-            val anySend = SendKind.entries.any { it != SendKind.REACTION && access.canSend(it) }
+            val anySend = SendKind.entries.any { it !in setOf(SendKind.REACTION, SendKind.VIDEO_NOTE) && access.canSend(it) }
             textIn.isEnabled = canText
             textIn.visibility = if (canText) View.VISIBLE else View.GONE
             send.visibility = if (canText) View.VISIBLE else View.GONE
@@ -796,7 +644,7 @@ class MainActivity : Activity() {
                     .put("message_id", edit.optLong("id")).put("text", text)
                 mode?.let { p.put("parse_mode", it) }
                 val res = api.callObj("editMessageText", p)
-                saveMessage(bot, res, outgoing = true)
+                updates.saveMessage(bot, res, outgoing = true)
             } else {
                 val access = requireSend(bot, chat, SendKind.TEXT)
                 if (access.kind == ChatKind.CHANNEL && extra?.optJSONObject("reply_markup")?.has("keyboard") == true)
@@ -807,9 +655,9 @@ class MainActivity : Activity() {
                 reply?.let { p.put("reply_parameters", JSONObject().put("message_id", it.optLong("id"))) }
                 extra?.keys()?.forEach { p.put(it, extra.opt(it)) }
                 val res = api.callObj("sendMessage", p)
-                saveMessage(bot, res, outgoing = true)
+                updates.saveMessage(bot, res, outgoing = true)
             }
-            ui.post {
+            post {
                 if (currentBot?.optLong("id") == bot.optLong("id") && currentChat?.optLong("id") == chat.optLong("id")) {
                     if (editing === edit) editing = null
                     if (replyTo === reply) replyTo = null
@@ -874,7 +722,7 @@ class MainActivity : Activity() {
         view.background = wallpaperDrawable(choice, cached)
         if (choice is WallpaperChoice.Photo && cached == null) thread {
             val bitmap = wallpapers.loadPhoto(choice)
-            ui.post {
+            post {
                 if (!isDestroyed && view.tag == choice && bitmap != null) {
                     view.background = wallpaperDrawable(choice, bitmap)
                 }
@@ -896,7 +744,7 @@ class MainActivity : Activity() {
                 else wallpapers.setChat(target, choice, photo)
                 true
             } catch (_: Exception) { false }
-            ui.post {
+            post {
                 savingWallpaper = false
                 if (!isDestroyed && !isFinishing) {
                     // Update only the background, preserving scroll position and any message draft.
@@ -1048,7 +896,7 @@ class MainActivity : Activity() {
                 if (resultCode == RESULT_OK && picked != null) {
                     thread {
                         val image = runCatching { wallpapers.readGalleryPhoto(picked) }.getOrNull()
-                        ui.post {
+                        post {
                             if (!isFinishing && !isDestroyed && activeWallpaperChat() == target) {
                                 if (image == null) toast("לא ניתן לפתוח את התמונה. אפשר לבחור תמונה אחרת.")
                                 showWallpaperPicker(target, image)
@@ -1101,7 +949,7 @@ class MainActivity : Activity() {
             val res = contentResolver.openInputStream(uri)?.use {
                 api(bot).upload(method, field, name, mime, it, extra)
             } ?: throw ApiException("לא ניתן לקרוא את הקובץ")
-            saveMessage(bot, res, outgoing = true)
+            updates.saveMessage(bot, res, outgoing = true)
             "נשלח ✅"
         }
     }
@@ -1147,8 +995,8 @@ class MainActivity : Activity() {
             if (canDelete(access, m)) items.add("מחק" to { bgTask {
                 if (!canDelete(accessNow(bot, chat), m)) throw ApiException("אי אפשר למחוק את ההודעה")
                 if (!api(bot).callBool("deleteMessage", params())) throw ApiException("ההודעה לא נמחקה")
-                store.saveMessages(bot.optLong("id"), cid, store.messages(bot.optLong("id"), cid).filter { it.optLong("id") != id })
-                ui.post { if (currentChat?.optLong("id") == cid) showChat(bot, chat, keepScroll = true) }; "נמחק"
+                store.deleteMessage(bot, cid, id)
+                post { if (activeWallpaperChat() == wallpaperChat(bot, chat)) showChat(bot, chat, keepScroll = true) }; "נמחק"
             } })
             if (items.isEmpty()) toast("אין פעולות זמינות להודעה") else menu("פעולות הודעה", items)
         }
@@ -1160,7 +1008,7 @@ class MainActivity : Activity() {
         bgTask {
             val chats = store.chats(bot.optLong("id")).filter { it.optLong("id") != chat.optLong("id") }
                 .filter { try { accessNow(bot, it).canSend(kind) } catch (_: Exception) { false } }
-            ui.post {
+            post {
                 if (target !== root) return@post
                 if (chats.isEmpty()) { toast("אין צ'אטים זמינים לשליחה"); return@post }
                 menu(if (copy) "העתק אל" else "העבר אל", chats.map { c -> chatTitle(c) to { bgTask {
@@ -1168,7 +1016,7 @@ class MainActivity : Activity() {
                     if (accessNow(bot, chat).protectedChat) throw ApiException("לא ניתן לשתף תוכן מוגן")
                     val res = api(bot).callObj(if (copy) "copyMessage" else "forwardMessage", JSONObject()
                         .put("chat_id", c.optLong("id")).put("from_chat_id", chat.optLong("id")).put("message_id", m.optLong("id")))
-                    if (!copy) saveMessage(bot, res, outgoing = true)
+                    if (!copy) updates.saveMessage(bot, res, outgoing = true)
                     if (copy) "הועתק" else "הועבר"
                 } } })
             }
@@ -1180,7 +1028,7 @@ class MainActivity : Activity() {
         bgTask {
             val api = api(bot)
             val full = api.callObj("getChat", JSONObject().put("chat_id", chat.optLong("id")))
-            rememberChat(bot, full)
+            updates.rememberChat(bot, full)
             val sb = StringBuilder()
             sb.append("${chatTitle(full)}\nסוג: ${full.optString("type")}\nמזהה: ${full.optLong("id")}\n")
             if (full.optString("username").isNotEmpty()) sb.append("@${full.optString("username")}\n")
@@ -1195,7 +1043,7 @@ class MainActivity : Activity() {
                     sb.append("• ${userName(a.optJSONObject("user"))} (${a.optString("status")})\n")
                 }
             } catch (_: Exception) {}
-            ui.post {
+            post {
                 AlertDialog.Builder(this).setTitle("מידע על הצ'אט").setMessage(sb.toString())
                     .setPositiveButton("סגור", null).show()
             }
@@ -1222,7 +1070,7 @@ class MainActivity : Activity() {
         add(ChatOp.INVITE, "צור קישור הזמנה נוסף") { bgTask {
             requireOp(bot, chat, ChatOp.INVITE)
             val link = api(bot).callObj("createChatInviteLink", params()).getString("invite_link")
-            ui.post { AlertDialog.Builder(this).setTitle("קישור הזמנה").setMessage(link).setPositiveButton("סגור", null).show() }; null
+            post { AlertDialog.Builder(this).setTitle("קישור הזמנה").setMessage(link).setPositiveButton("סגור", null).show() }; null
         } }
         add(ChatOp.RESTRICT, "השתק משתמש / אפס הגבלות") { restrictDialog(bot, chat, access, mute = true) }
         add(ChatOp.BAN, if (access.allows(ChatOp.UNBAN)) "חסום משתמש / שחרר חסימה" else "חסום משתמש") {
@@ -1244,11 +1092,14 @@ class MainActivity : Activity() {
         add(ChatOp.LEAVE, "עזוב את הצ'אט") {
             menu("הבוט יעזוב את הצ'אט?", listOf("כן, עזוב" to { bgTask {
                 requireOp(bot, chat, ChatOp.LEAVE); api(bot).callBool("leaveChat", params())
-                ui.post { accessByChat.remove(accessKey(bot, chat)); showChats(bot) }; "הבוט עזב"
+                post {
+                    accessByChat.remove(accessKey(bot, chat))
+                    if (currentBot === bot && (currentChat == null || currentChat === chat)) showChats(bot)
+                }; "הבוט עזב"
             } }))
         }
         items.add("הסר מהרשימה (מקומי)" to {
-            store.saveChats(bot.optLong("id"), store.chats(bot.optLong("id")).filter { it.optLong("id") != cid })
+            store.hideChat(bot, cid)
             bgTask { wallpapers.setChat(wallpaperChat(bot, chat), null, null); null }
             showChats(bot)
         })
@@ -1266,7 +1117,7 @@ class MainActivity : Activity() {
                 if (mute) {
                     val permissions = JSONObject()
                     val sendFields = SendKind.entries.map { it.permission } +
-                        listOf("can_send_video_notes", "can_add_web_page_previews")
+                        listOf("can_add_web_page_previews")
                     val other = listOf("can_edit_tag", "can_change_info", "can_invite_users", "can_pin_messages", "can_manage_topics")
                     val client = api(bot)
                     // Preserve non-messaging rights while muting. Sending all true on release resets the override.
@@ -1323,7 +1174,7 @@ class MainActivity : Activity() {
                     if (!api(bot).callBool("promoteChatMember", payload)) throw ApiException("טלגרם לא אישרה את השינוי")
                     return "נשמר"
                 }
-                ui.post {
+                post {
                     if (root !== target) return@post
                     val items = mutableListOf<Pair<String, () -> Unit>>()
                     // Do not silently replace an existing administrator's selected rights.
@@ -1390,7 +1241,7 @@ class MainActivity : Activity() {
                     if (!api(bot).callBool(method, JSONObject().put("chat_id", chatId).put("user_id", uid)))
                         throw ApiException("טלגרם לא אישרה את הפעולה")
                     // If the network succeeded, report that outcome even when the local write fails.
-                    try { store.removeJoinRequest(botId, chatId, uid, date) } catch (_: Exception) {
+                    try { store.removeJoinRequest(bot, chatId, uid, date) } catch (_: Exception) {
                         return@bgTask if (approve) "אושר בטלגרם, אך לא הוסר מהרשימה המקומית" else "נדחה בטלגרם, אך לא הוסר מהרשימה המקומית"
                     }
                     if (approve) "אושר" else "נדחה"
@@ -1398,7 +1249,7 @@ class MainActivity : Activity() {
                 menu("$display · $identifier", listOf("אשר הצטרפות" to { decide(true) }, "דחה הצטרפות" to { decide(false) },
                     "הסר מהרשימה במכשיר בלבד" to {
                         menu("להסיר בלי לפעול בטלגרם?", listOf("כן, הסר מקומית" to { bgTask {
-                            store.removeJoinRequest(botId, chatId, req.optLong("user_id"), req.optLong("date")); "הוסר מקומית"
+                            store.removeJoinRequest(bot, chatId, req.optLong("user_id"), req.optLong("date")); "הוסר מקומית"
                         } }))
                     }))
             }
@@ -1424,8 +1275,8 @@ class MainActivity : Activity() {
                 if (quiz.isChecked) p.put("type", "quiz").put("correct_option_ids", JSONArray(listOf(0)))
                 requireSend(bot, chat, SendKind.POLL)
                 val res = api(bot).callObj("sendPoll", p)
-                saveMessage(bot, res, outgoing = true)
-                ui.post { showChat(bot, chat) }; null
+                updates.saveMessage(bot, res, outgoing = true)
+                null
             }
         }
     }
@@ -1436,7 +1287,7 @@ class MainActivity : Activity() {
                 requireSend(bot, chat, SendKind.OTHER)
                 val res = api(bot).callObj("sendDice", JSONObject()
                     .put("chat_id", chat.optLong("id")).put("emoji", e))
-                saveMessage(bot, res, outgoing = true); ui.post { showChat(bot, chat) }; null } }
+                updates.saveMessage(bot, res, outgoing = true); null } }
         })
     }
 
@@ -1450,7 +1301,7 @@ class MainActivity : Activity() {
                     .put("chat_id", chat.optLong("id"))
                     .put("latitude", lat.text.toString().toDoubleOrNull() ?: 0.0)
                     .put("longitude", lon.text.toString().toDoubleOrNull() ?: 0.0))
-                saveMessage(bot, res, outgoing = true); ui.post { showChat(bot, chat) }; null
+                updates.saveMessage(bot, res, outgoing = true); null
             }
         }
     }
@@ -1464,7 +1315,7 @@ class MainActivity : Activity() {
                 val res = api(bot).callObj("sendContact", JSONObject()
                     .put("chat_id", chat.optLong("id"))
                     .put("phone_number", phone.text.toString()).put("first_name", name.text.toString()))
-                saveMessage(bot, res, outgoing = true); ui.post { showChat(bot, chat) }; null
+                updates.saveMessage(bot, res, outgoing = true); null
             }
         }
     }
@@ -1476,7 +1327,7 @@ class MainActivity : Activity() {
                 requireSend(bot, chat, SendKind.OTHER)
                 val res = api(bot).callObj("sendSticker", JSONObject()
                     .put("chat_id", chat.optLong("id")).put("sticker", fid.text.toString().trim()))
-                saveMessage(bot, res, outgoing = true); ui.post { showChat(bot, chat) }; null
+                updates.saveMessage(bot, res, outgoing = true); null
             }
         }
     }
@@ -1517,7 +1368,7 @@ class MainActivity : Activity() {
         menu("ניהול @${bot.optString("username")}", listOf(
             "ℹ️ מידע על הבוט" to { bgTask {
                 val me = api(bot).callObj("getMe")
-                ui.post { AlertDialog.Builder(this).setTitle("הבוט")
+                post { AlertDialog.Builder(this).setTitle("הבוט")
                     .setMessage("${me.optString("first_name")}\n@${me.optString("username")}\nמזהה: ${me.optLong("id")}\n" +
                         "יכול להצטרף לקבוצות: ${me.optBoolean("can_join_groups")}\n" +
                         "קורא כל הודעות קבוצה: ${me.optBoolean("can_read_all_group_messages")}\n" +
@@ -1529,7 +1380,7 @@ class MainActivity : Activity() {
             "⌨️ פקודות (תפריט /)" to { commandsDialog(bot) },
             "🪝 Webhook: מידע" to { bgTask {
                 val info = api(bot).callObj("getWebhookInfo")
-                ui.post { AlertDialog.Builder(this).setTitle("Webhook")
+                post { AlertDialog.Builder(this).setTitle("Webhook")
                     .setMessage(info.toString(2)).setPositiveButton("סגור", null).show() }; null } },
             "🪝 Webhook: קביעה" to {
                 val url = input("https://…")
@@ -1562,7 +1413,7 @@ class MainActivity : Activity() {
                 val c = current.optJSONObject(i) ?: continue
                 sb.append("${c.optString("command")} - ${c.optString("description")}\n")
             }
-            ui.post {
+            post {
                 val inp = input("פקודה בכל שורה: start - התחלה", multi = true)
                 inp.setText(sb.toString().trim())
                 dialog("פקודות הבוט", form(inp), "שמור") {
