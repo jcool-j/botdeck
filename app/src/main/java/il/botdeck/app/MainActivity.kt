@@ -774,9 +774,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val before = root?.parent as? ScrollView
         val y = before?.scrollY ?: 0
         val reading = before != null && (root?.height ?: 0) - before.height - y > dp(72)
-        showChat(bot, chat)
-        val after = root?.parent as? ScrollView
-        if (reading) after?.post { after.scrollTo(0, y) }
+        // A composer change should not replay the jump to the original search result.
+        showChat(bot, chat, resumeScrollAt = if (reading) y else Int.MAX_VALUE)
     }
 
     private fun startReply(bot: JSONObject, chat: JSONObject, message: JSONObject) {
@@ -818,7 +817,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         target.postDelayed({ if (target.foreground === tint) target.foreground = null }, 1500)
     }
 
-    private fun renderMessages(bot: JSONObject, chat: JSONObject, content: LinearLayout, scrollToEnd: Boolean) {
+    private fun renderMessages(bot: JSONObject, chat: JSONObject, content: LinearLayout,
+                               scrollToEnd: Boolean, resumeScrollAt: Int? = null) {
         val focusId = localSearchView?.messageId
         var match: View? = null
         val scroll = content.parent as ScrollView
@@ -959,7 +959,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         scroll.post {
             val target = match
-            if (target != null && scrollToEnd) {
+            if (resumeScrollAt != null) {
+                scroll.scrollTo(0, resumeScrollAt.coerceAtMost(content.height))
+            } else if (target != null && scrollToEnd) {
                 scroll.scrollTo(0, (target.top - dp(16)).coerceAtLeast(0))
                 target.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
             } else {
@@ -1023,7 +1025,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private fun showChat(bot: JSONObject, chat: JSONObject, keepScroll: Boolean = false,
-                         threadId: Long = 0, fromSearch: LocalSearchView? = null) {
+                         threadId: Long = 0, fromSearch: LocalSearchView? = null,
+                         resumeScrollAt: Int? = null) {
         val sameChat = currentBot?.optLong("id") == bot.optLong("id") && currentChat?.optLong("id") == chat.optLong("id")
         if (keepScroll && sameChat) { root?.let { renderMessages(bot, chat, it, false) }; return }
         if (!sameChat) {
@@ -1041,7 +1044,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 "פעולות צ'אט" to { chatActions(bot, chat) }), isChat = true,
             subtitle = chatKindLabel(chat), avatarId = chat.optLong("id"), onIdentity = { chatInfo(bot, chat) })
         refreshChatWallpaper(wallpaperChat(bot, chat))
-        renderMessages(bot, chat, content, true)
+        renderMessages(bot, chat, content, true, resumeScrollAt)
         // compose bar appended to outer layout
         val outer = content.parent.parent.parent as LinearLayout
         if (chat.isForum()) {
@@ -1491,7 +1494,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val items = mutableListOf<Pair<String, () -> Unit>>()
             if (access.canSend(SendKind.TEXT)) {
                 items.add("תגובה" to { startReply(bot, chat, m) })
-                if (m.quotableText().isNotBlank()) items.add("בחירת ציטוט" to { chooseQuote(bot, chat, m) })
+                if (!access.protectedChat && !m.optBoolean("protected") && m.quotableText().isNotBlank()) {
+                    items.add("בחירת ציטוט" to { chooseQuote(bot, chat, m) })
+                }
             }
             val canEdit = m.optBoolean("outgoing") && m.optString("raw_text").isNotEmpty() && access.canSend(SendKind.TEXT)
             if (canEdit) items.add("עריכה" to { draft.edit = m; draft.editText = m.optString("raw_text"); draft.reply = null; showChat(bot, chat) })
