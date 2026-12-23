@@ -83,6 +83,7 @@ class FeaturesTest {
     }, {
         click("Fixture")
         click("חיפוש במכשיר")
+        shadowOf(Looper.getMainLooper()).idle()
         val search = dialog()
         val input = search.window!!.decorView.tree().filterIsInstance<EditText>().single()
         assertEquals(View.LAYOUT_DIRECTION_RTL, input.layoutDirection)

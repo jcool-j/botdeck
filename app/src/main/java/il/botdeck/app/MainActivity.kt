@@ -531,7 +531,12 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private fun searchDialog(bot: JSONObject) {
-        val input = input("שם צ׳אט, טקסט או כיתוב")
+        val input = input("שם צ׳אט, טקסט או כיתוב").apply {
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            textDirection = View.TEXT_DIRECTION_FIRST_STRONG_RTL
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+        }
         val note = tv("החיפוש נעשה במכשיר בלבד, בצ׳אטים שברשימה ובהודעות השמורות של הבוט הזה. עד 100 תוצאות.", 14f, MUTED)
         dialog("חיפוש מקומי", form(note, input), "חיפוש") {
             val query = input.text.toString()
