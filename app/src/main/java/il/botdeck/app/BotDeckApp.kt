@@ -10,10 +10,29 @@ internal open class BotDeckApp : Application() {
     internal open fun client(token: String) = TelegramApi(token)
 
     private val ui = Handler(Looper.getMainLooper())
+    internal val mediaCache by lazy { MediaCache(java.io.File(cacheDir, "incoming")) }
+    private val cleanup = object : Runnable {
+        override fun run() {
+            kotlin.concurrent.thread(name = "BotDeck local cleanup") {
+                mediaCache.clean()
+                try { store.pruneExpired() } catch (_: Exception) {
+                    ui.post { listener?.onNotice("ניקוי ההיסטוריה המקומית נכשל") }
+                }
+            }
+            ui.postDelayed(this, MEDIA_TTL)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        ui.post(cleanup)
+    }
+
     internal val updates by lazy {
         BotUpdates(store, ::client,
             { botId, chatId, role -> ui.post { listener?.onChanged(botId, chatId, role) } },
-            { message -> ui.post { listener?.onNotice(message) } })
+            { message -> ui.post { listener?.onNotice(message) } },
+            { revision, status -> ui.post { listener?.onConnection(revision, status) } })
     }
 
     fun finishSend(owner: Composer, sent: Boolean, text: String, edit: org.json.JSONObject?, reply: org.json.JSONObject?) {
@@ -37,6 +56,7 @@ internal open class BotDeckApp : Application() {
     }
 
     internal interface Listener {
+        fun onConnection(revision: String, status: PollStatus)
         fun onSent(owner: Composer)
         fun onChanged(botId: Long, chatId: Long, roleChanged: Boolean)
         fun onNotice(message: String)

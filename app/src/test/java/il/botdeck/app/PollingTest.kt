@@ -191,6 +191,98 @@ class PollingTest {
         assertEquals(listOf(100L, 101L), acknowledged)
     }
 
+    @Test fun retentionSurvivesRestartAndIsLimitedToTheChosenBot() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        store.saveBot(JSONObject().put("id", 77), "77:fixture")
+        val rows = listOf(5, 14, 40).map { days -> JSONObject().put("date", (now.wall - days * day) / 1000) }
+        store.saveMessages(7, 22, rows)
+        store.saveMessages(77, 22, rows)
+        store.recordUpdate(bot, 47) {}
+        store.setHistoryDays(bot, 30)
+        assertEquals(2, store.messages(7, 22).size)
+        val restored = openStore()
+        assertEquals(30, restored.historyDays(7))
+        restored.setHistoryDays(bot, 7)
+        assertEquals(1, restored.messages(7, 22).size)
+        assertEquals(48L, restored.nextOffset(bot))
+        now = PollTime(now.wall + 3 * day, now.elapsed + 3 * day)
+        restored.pruneExpired()
+        assertFalse(prefs.contains("msgs_7_22"))
+        assertEquals(3, restored.messages(77, 22).size)
+        assertEquals(0, restored.historyDays(77))
+        restored.removeBot(7)
+        assertEquals(0, restored.historyDays(7))
+    }
+
+    @Test fun searchIsScopedToVisibleChatsAndCurrentBot() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        val chats = listOf(JSONObject().put("id", 22).put("title", "שָׁלוֹם"))
+        store.saveChats(7, chats)
+        store.saveChats(77, chats)
+        fun rows(text: String) = listOf(JSONObject().put("id", 10).put("text", text))
+        store.saveMessages(7, 22, rows("כִּתּוּב"))
+        store.saveMessages(77, 22, rows("פרטי"))
+        assertNull(store.search(bot, "שלום").single().messageId)
+        assertEquals(10L, store.search(bot, "כתּוב").single().messageId)
+        assertTrue(store.search(bot, "פרטי").isEmpty())
+        store.hideChat(bot, 22)
+        assertTrue(store.search(bot, "כתוב").isEmpty())
+    }
+
+    @Test fun topicsFromDifferentBotsAndChatsAreIsolated() {
+        val store = openStore()
+        val first = store.saveBot(me, "7:fixture")
+        val second = store.saveBot(JSONObject().put("id", 77), "77:fixture")
+        val updates = worker(store)
+        fun topic(bot: JSONObject, chatId: Long, title: String) {
+            val chat = JSONObject().put("id", chatId).put("type", "supergroup").put("is_forum", true)
+            updates.saveMessage(bot, JSONObject().put("chat", chat).put("message_id", 21)
+                .put("message_thread_id", 21).put("forum_topic_created", JSONObject().put("name", title)))
+        }
+        topic(first, -10, "צוות")
+        topic(first, -11, "פניות")
+        topic(second, -10, "כספים")
+        assertTrue(topicLabels(store.messages(7, -10)).getValue(21L).startsWith("צוות"))
+        assertTrue(topicLabels(store.messages(7, -11)).getValue(21L).startsWith("פניות"))
+        assertTrue(topicLabels(store.messages(77, -10)).getValue(21L).startsWith("כספים"))
+        assertEquals(21L, store.search(first, "צוות").single().threadId)
+        assertTrue(store.search(first, "כספים").isEmpty())
+    }
+
+    @Test fun pollingRecoversAndDoesNotChangeAnotherBotsStatus() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        val other = store.saveBot(JSONObject().put("id", 70), "70:fixture")
+        val worker = worker(store)
+        val attempts = java.util.concurrent.atomic.AtomicInteger()
+        val release = java.util.concurrent.CountDownLatch(1)
+        beforeResponse = {
+            when (attempts.incrementAndGet()) {
+                1 -> throw IOException("offline")
+                2 -> Unit
+                else -> release.await(8, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        fun await(state: Connection) {
+            val deadline = System.nanoTime() + 6_000_000_000L
+            while (worker.status(bot.getString("credential_revision")).state != state) {
+                if (System.nanoTime() > deadline) fail("Expected $state")
+                Thread.sleep(10)
+            }
+        }
+        try {
+            worker.startPolling(bot)
+            await(Connection.NETWORK)
+            assertEquals(Connection.CONNECTING, worker.status(other.getString("credential_revision")).state)
+            await(Connection.ONLINE)
+        } finally {
+            store.removeBot(7)
+            release.countDown()
+        }
+    }
+
     @Test fun handlerFailureDiscardsStagedEdits() {
         val store = openStore()
         val bot = store.saveBot(me, "7:fixture")
