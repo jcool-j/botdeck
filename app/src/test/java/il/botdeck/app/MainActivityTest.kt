@@ -24,7 +24,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-class OfflineApp : BotDeckApp() {
+internal class OfflineApp : BotDeckApp() {
     override val store by lazy {
         Store(this, object : BotTokenCipher {
             override fun encrypt(botId: Long, token: String) = "fixture-box"
@@ -32,6 +32,9 @@ class OfflineApp : BotDeckApp() {
         })
     }
     val polls = AtomicInteger()
+    val sends = AtomicInteger()
+    val sending = CountDownLatch(1)
+    val releaseSend = CountDownLatch(1)
     val polling = CountDownLatch(1)
     val releasePoll = CountDownLatch(1)
 
@@ -50,6 +53,12 @@ class OfflineApp : BotDeckApp() {
                     """{"ok":true,"result":[{"update_id":15,"message":{"message_id":9,"chat":{"id":22},"text":"late"}}]}"""
                 }
                 "getChat" -> """{"ok":true,"result":{"id":22,"type":"private"}}"""
+                "sendMessage" -> {
+                    sends.incrementAndGet()
+                    sending.countDown()
+                    releaseSend.await(10, TimeUnit.SECONDS)
+                    """{"ok":true,"result":{"message_id":3,"chat":{"id":22},"text":"fixture"}}"""
+                }
                 else -> error("Unexpected request")
             }.byteInputStream()
         }
@@ -77,8 +86,59 @@ class MainActivityTest {
         input.setText("invalid")
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
         shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(dialog.isShowing)
+        dialog.dismiss()
         assertTrue((controller.get().application as OfflineApp).store.bots().isEmpty())
         controller.pause().stop().destroy()
+    }
+
+    private fun awaitUi(condition: () -> Boolean) {
+        val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        do {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (condition()) return
+            Thread.sleep(10)
+        } while (System.nanoTime() < until)
+        fail("Timed out waiting for the simulated UI")
+    }
+
+    @Test fun openChatRotateAndDoubleTapPreservesTheNextDraft() {
+        val app = RuntimeEnvironment.getApplication() as OfflineApp
+        app.store.saveBot(JSONObject("""{"id":7,"first_name":"Fixture","username":"fixture"}"""), "7:fixture")
+        app.store.saveChats(7, listOf(JSONObject("""{"id":22,"type":"private","first_name":"Chat"}""")))
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        fun views() = controller.get().window.decorView.tree()
+        fun clickRow(label: String) {
+            val row = views().filterIsInstance<TextView>().first { it.text.toString() == label }
+            generateSequence<View>(row) { it.parent as? View }.first { it.isClickable }.performClick()
+        }
+        fun input() = views().filterIsInstance<EditText>().single()
+        try {
+            clickRow("Fixture")
+            clickRow("Chat")
+            awaitUi { input().isEnabled }
+            input().setText("fixture")
+            controller.recreate()
+            awaitUi { input().isEnabled }
+            assertEquals("fixture", input().text.toString())
+            val send = views().first { it.contentDescription == "שלח" }
+            send.performClick()
+            send.performClick()
+            assertTrue(app.sending.await(5, TimeUnit.SECONDS))
+            input().setText("טיוטה חדשה")
+            app.releaseSend.countDown()
+            awaitUi { app.store.messages(7, 22).size == 1 }
+            shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
+            assertEquals(1, app.sends.get())
+            assertEquals("טיוטה חדשה", input().text.toString())
+            views().first { it.contentDescription == "חזרה" }.performClick()
+            assertTrue(views().none { it is EditText })
+        } finally {
+            app.store.removeBot(7)
+            app.releaseSend.countDown()
+            app.releasePoll.countDown()
+            controller.pause().stop().destroy()
+        }
     }
 
     @Test fun recreationUsesOnePollerAndLateWritesCannotRestoreDeletedHistory() {

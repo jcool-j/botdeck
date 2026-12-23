@@ -4,7 +4,7 @@ import android.app.Application
 import android.os.Handler
 import android.os.Looper
 
-open class BotDeckApp : Application() {
+internal open class BotDeckApp : Application() {
     internal open val store by lazy { Store(this) }
     internal val wallpapers by lazy { WallpaperStore(this) }
     internal open fun client(token: String) = TelegramApi(token)
@@ -16,7 +16,28 @@ open class BotDeckApp : Application() {
             { message -> ui.post { listener?.onNotice(message) } })
     }
 
+    fun finishSend(owner: Composer, sent: Boolean, text: String, edit: org.json.JSONObject?, reply: org.json.JSONObject?) {
+        ui.post {
+            owner.sending = false
+            if (!sent) return@post
+            if (edit == null && owner.text == text) owner.text = ""
+            if (owner.edit === edit && owner.editText == text) owner.edit = null
+            if (owner.reply === reply) owner.reply = null
+            listener?.onSent(owner)
+        }
+    }
+
+    fun finishAttachment(owner: Composer, reply: org.json.JSONObject?) {
+        ui.post {
+            if (reply != null && owner.reply === reply) {
+                owner.reply = null
+                listener?.onSent(owner)
+            }
+        }
+    }
+
     internal interface Listener {
+        fun onSent(owner: Composer)
         fun onChanged(botId: Long, chatId: Long, roleChanged: Boolean)
         fun onNotice(message: String)
     }
