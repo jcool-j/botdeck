@@ -52,6 +52,15 @@ BotDeck is independent. No Telegram logo, launcher, account or protocol code is 
   and clipped formatting entities from the received message or caption.
   It does not retain a second copy of the replied-to message or download history.
 
+* Navigation changes dated 2026-12-23 adapt the first visible row and offset
+  strategy in [DialogsActivity.java](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java#L2030-L2048)
+  to ReadingPosition.kt with local IDs and in-memory positions. The return
+  target in Composer.kt and MainActivity.kt follows
+  [ChatActivity.onPageDownClicked](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java#L11319-L11335)
+  and returnToMessageId (line 18240). BotDeck offers separate actions to
+  return to a reply and to reach the bottom. Both actions use local messages only.
+  See the [Hebrew navigation review](../navigation-review-he.md).
+
 ## Offline previews
 
 These are Robolectric API 34 native renders of the activity content at 390 × 790 mdpi,
