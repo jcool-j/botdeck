@@ -172,6 +172,49 @@ class FeaturesTest {
         assertEquals("לדוגמה", params.getString("quote"))
     })
 
+    private fun assertQuoteMenu(chatProtected: Boolean, messageProtected: Boolean) = runScreen({ bot ->
+        app.protectChat = chatProtected
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":2,"text":"הודעה לדוגמה",
+            "chat":{"id":22,"type":"private","first_name":"שיחה"}}""")
+            .put("has_protected_content", messageProtected))
+    }, {
+        openConversation()
+        (label("הודעה לדוגמה").parent as ReplyCell).performLongClick()
+        await { dialog()?.isShowing == true }
+        val list = dialog().listView
+        val actions = (0 until list.count).map { list.getItemAtPosition(it).toString() }
+        assertTrue("תגובה" in actions)
+        assertEquals(!chatProtected && !messageProtected, "בחירת ציטוט" in actions)
+        dialog().dismiss()
+    })
+
+    @Test fun protectedChatAllowsReplyButNotQuoteSelection() = assertQuoteMenu(true, false)
+    @Test fun protectedMessageAllowsReplyButNotQuoteSelection() = assertQuoteMenu(false, true)
+    @Test fun unprotectedMessageOffersReplyAndQuoteSelection() = assertQuoteMenu(false, false)
+
+    @Test @Config(qualifiers = "en-rUS-w360dp-h580dp")
+    fun replyingAtBottomAfterOpeningSearchHitStaysAtBottom() = runScreen(::conversation, {
+        searchFor("הודעה 2 לדוגמה")
+        choose("שיחה")
+        click("רענן")
+        await { views().filterIsInstance<EditText>().single().isEnabled }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        fun chatScroll() = views().filterIsInstance<ScrollView>().single()
+        fun bottomY(scroll: ScrollView) = scroll.getChildAt(0).height - scroll.height
+        val initial = chatScroll()
+        assertTrue(bottomY(initial) - initial.scrollY > 300)
+        initial.scrollTo(0, bottomY(initial))
+        (label("הודעה 25 לדוגמה").parent as ReplyCell).performLongClick()
+        await { dialog()?.isShowing == true }
+        choose("תגובה")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        assertTrue(label("תגובה: הודעה 25").isShown)
+        val after = chatScroll()
+        assertTrue(bottomY(after) > 300)
+        assertEquals(bottomY(after), after.scrollY)
+        assertTrue((label("הודעה 2 לדוגמה").parent as ReplyCell).isActivated)
+    })
+
     @Test @Config(qualifiers = "en-rUS-w320dp-h580dp")
     fun settingsAndAttachmentActionsStayHebrew() = runScreen(::conversation, {
         fun assertHebrew() {
