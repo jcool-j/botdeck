@@ -251,6 +251,38 @@ class PollingTest {
         assertTrue(store.search(first, "כספים").isEmpty())
     }
 
+    @Test fun pollingRecoversAndDoesNotChangeAnotherBotsStatus() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        val other = store.saveBot(JSONObject().put("id", 70), "70:fixture")
+        val worker = worker(store)
+        val attempts = java.util.concurrent.atomic.AtomicInteger()
+        val release = java.util.concurrent.CountDownLatch(1)
+        beforeResponse = {
+            when (attempts.incrementAndGet()) {
+                1 -> throw IOException("offline")
+                2 -> Unit
+                else -> release.await(8, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        fun await(state: Connection) {
+            val deadline = System.nanoTime() + 6_000_000_000L
+            while (worker.status(bot.getString("credential_revision")).state != state) {
+                if (System.nanoTime() > deadline) fail("Expected $state")
+                Thread.sleep(10)
+            }
+        }
+        try {
+            worker.startPolling(bot)
+            await(Connection.NETWORK)
+            assertEquals(Connection.CONNECTING, worker.status(other.getString("credential_revision")).state)
+            await(Connection.ONLINE)
+        } finally {
+            store.removeBot(7)
+            release.countDown()
+        }
+    }
+
     @Test fun handlerFailureDiscardsStagedEdits() {
         val store = openStore()
         val bot = store.saveBot(me, "7:fixture")

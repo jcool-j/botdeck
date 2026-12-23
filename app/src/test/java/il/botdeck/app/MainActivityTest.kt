@@ -34,6 +34,9 @@ internal class OfflineApp : BotDeckApp() {
             override fun decrypt(botId: Long, box: String) = "7:fixture"
         })
     }
+    val accesses = AtomicInteger()
+    val downloads = AtomicInteger()
+    val sentBodies = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
     val uploads = java.util.concurrent.CopyOnWriteArrayList<String>()
     val polls = AtomicInteger()
     val sends = AtomicInteger()
@@ -57,16 +60,31 @@ internal class OfflineApp : BotDeckApp() {
                     releasePoll.await(15, TimeUnit.SECONDS)
                     """{"ok":true,"result":[{"update_id":15,"message":{"message_id":9,"chat":{"id":22},"text":"late"}}]}"""
                 }
-                "getChat" -> """{"ok":true,"result":{"id":22,"type":"private"}}"""
+                "getChat" -> {
+                    accesses.incrementAndGet()
+                    if (JSONObject(body.toString("UTF-8")).optLong("chat_id") == -100L)
+                        """{"ok":true,"result":{"id":-100,"type":"supergroup","is_forum":true}}"""
+                    else """{"ok":true,"result":{"id":22,"type":"private"}}"""
+                }
+                "getChatMember" -> """{"ok":true,"result":{"status":"member"}}"""
+                "getFile" -> {
+                    downloads.incrementAndGet()
+                    """{"ok":true,"result":{"file_path":"documents/test.pdf","file_size":3}}"""
+                }
+                "test.pdf" -> "abc"
                 "sendPhoto" -> {
                     uploads.add(body.toString("UTF-8"))
                     """{"ok":true,"result":{"message_id":6,"chat":{"id":22},"photo":[]}}"""
                 }
                 "sendMessage" -> {
+                    val params = JSONObject(body.toString("UTF-8"))
+                    sentBodies.add(params)
                     sends.incrementAndGet()
                     sending.countDown()
                     releaseSend.await(10, TimeUnit.SECONDS)
-                    """{"ok":true,"result":{"message_id":3,"chat":{"id":22},"text":"fixture"}}"""
+                    if (params.optLong("chat_id") == -100L)
+                        """{"ok":true,"result":{"message_id":55,"chat":{"id":-100,"type":"supergroup","is_forum":true},"text":"reply"}}"""
+                    else """{"ok":true,"result":{"message_id":3,"chat":{"id":22},"text":"fixture"}}"""
                 }
                 else -> error("Unexpected request")
             }.byteInputStream()
