@@ -291,6 +291,37 @@ class FeaturesTest {
         assertEquals(0, app.downloads.get())
     })
 
+    @Test @Config(qualifiers = "en-rUS-w360dp-h580dp")
+    fun listKeepsVisibleChatOnReorderBackAndRecreation() = runScreen({ bot ->
+        for (id in 100..127) app.updates.rememberChat(bot,
+            JSONObject().put("id", id).put("first_name", "שיחה $id").put("type", "private"))
+    }, { controller ->
+        click("Fixture")
+        fun layout() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        fun scroll() = views().filterIsInstance<ScrollView>().single()
+        fun row() = views().first { it.tag == 112L }
+        layout()
+        scroll().scrollTo(0, row().top + 8)
+        val bot = app.store.bots().single()
+        val chats = app.store.chats(7)
+        app.store.saveChats(7, listOf(chats.last()) + chats.dropLast(1))
+        activity.onChanged(7, 127, false)
+        layout()
+        assertEquals(-8, row().top - scroll().scrollY)
+        click("שיחה 113")
+        views().first { it.contentDescription == "חזרה" }.performClick()
+        layout()
+        assertEquals(-8, row().top - scroll().scrollY)
+        controller.recreate()
+        activity = controller.get()
+        layout()
+        assertEquals(-8, row().top - scroll().scrollY)
+        scroll().scrollTo(0, 0)
+        activity.onChanged(bot.getLong("id"), 100, false)
+        layout()
+        assertEquals(0, scroll().scrollY)
+    })
+
     private fun searchFor(query: String) {
         click("Fixture")
         click("חיפוש במכשיר")

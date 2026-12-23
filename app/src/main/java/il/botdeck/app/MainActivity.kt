@@ -47,6 +47,18 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun activeWallpaperChat(): WallpaperChat? = currentBot?.let { bot -> currentChat?.let { wallpaperChat(bot, it) } }
     private val ui = Handler(Looper.getMainLooper())
     private var root: LinearLayout? = null
+    private data class RetainedScreen(
+        val revision: String,
+        val list: ReadingPosition?,
+        val composer: Composer?,
+        val reading: ReadingPosition? = null
+    )
+    private var listPosition: ReadingPosition? = null
+    private fun captureList() {
+        if (currentBot != null && currentChat == null) {
+            root?.let { ReadingPosition.capture(it, keepStart = true) }?.let { listPosition = it }
+        }
+    }
     private var currentBot: JSONObject? = null
     private var currentChat: JSONObject? = null
     // Non-null for a chat opened from local search, including a chat-title-only match.
@@ -208,8 +220,12 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val restoreChat = savedInstanceState?.getLong("active_chat")?.let { id ->
             restoreBot?.let { store.chats(it.optLong("id")).find { chat -> chat.optLong("id") == id } }
         }
+        val retained = (lastNonConfigurationInstance as? RetainedScreen)?.takeIf {
+            it.revision == restoreBot?.optString("credential_revision")
+        }
+        listPosition = retained?.list
         if (restoreBot != null && restoreChat != null) {
-            val previous = lastNonConfigurationInstance as? Composer
+            val previous = retained?.composer
             if (previous?.revision == restoreBot.optString("credential_revision") && previous.chatId == restoreChat.optLong("id")) {
                 draft = previous
                 currentBot = restoreBot
@@ -227,7 +243,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (!migrated) toast("לא ניתן להצפין טוקנים ישנים. הטוקנים לא נמחקו, נסה לפתוח מחדש את האפליקציה.")
     }
 
-    override fun onRetainNonConfigurationInstance(): Any? = draft.takeIf { currentChat != null }
+    override fun onRetainNonConfigurationInstance(): Any? {
+        val bot = currentBot ?: return null
+        captureList()
+        return RetainedScreen(bot.getString("credential_revision"), listPosition, draft.takeIf { currentChat != null })
+    }
 
     @Suppress("DEPRECATION")
     @Deprecated("Legacy back navigation for Android 8 and later")
@@ -475,6 +495,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun listRow(title: String, sub: String, id: Long, time: String? = null, status: TextView? = null,
                         action: () -> Unit, more: () -> Unit): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
+        tag = id
         val row = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(70)
             setPaddingRelative(dp(11), dp(7), dp(4), dp(7)); background = touch(SURFACE, 0)
@@ -629,6 +650,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     // ---------- bots screen ----------
     private fun showBots() {
+        listPosition = null
         currentBot = null; currentChat = null; activeComposer = null; localSearchView = null
         draft = Composer("", 0); activeInput = null
         val content = screen("BotDeck", actions = listOf("＋ הוסף בוט" to { addBotDialog() }), subtitle = "הבוטים שלי")
@@ -675,6 +697,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     // ---------- chats screen ----------
     private fun showChats(bot: JSONObject) {
+        if (currentBot?.optString("credential_revision") != bot.optString("credential_revision")) {
+            listPosition = null
+        } else captureList()
         activeComposer = null
         currentBot = bot; currentChat = null; localSearchView = null
         draft = Composer("", 0); activeInput = null
@@ -707,6 +732,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val preview = (if (sent) "אתם: " else "") + (if (topic > 0) "‎#$topic · " else "") + (last?.optString("text")?.replace('\n', ' ')?.ifBlank { null } ?: chatKindLabel(chat))
             content.addView(listRow(chatTitle(chat), preview, chat.optLong("id"),
                 last?.let { msgClock(it.optLong("date")) }, action = { showChat(bot, chat, threadId = topic) }, more = { chatActions(bot, chat) }))
+        }
+        listPosition?.let { position ->
+            content.post {
+                if (root === content) (content.parent as ScrollView).scrollTo(0, position.resolve(content))
+            }
         }
     }
 
@@ -1030,6 +1060,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val sameChat = currentBot?.optLong("id") == bot.optLong("id") && currentChat?.optLong("id") == chat.optLong("id")
         if (keepScroll && sameChat) { root?.let { renderMessages(bot, chat, it, false) }; return }
         if (!sameChat) {
+            captureList()
             draft = Composer(bot.getString("credential_revision"), chat.getLong("id"),
                 if (chat.isForum()) threadId else 0)
             localSearchView = null
