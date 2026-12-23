@@ -5,6 +5,9 @@ import android.content.Intent
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.view.MotionEvent
+import android.widget.ScrollView
+import org.robolectric.shadows.ShadowToast
 import android.widget.EditText
 import android.widget.TextView
 import org.json.JSONObject
@@ -77,6 +80,155 @@ class FeaturesTest {
         assertEquals(0, app.store.historyDays(7))
         choose("אישור וניקוי")
         await { app.store.historyDays(7) == 7 }
+    })
+
+    private fun conversation(bot: JSONObject) {
+        for (i in 1..25) {
+            val message = JSONObject("""{"message_id":$i,"text":"הודעה $i לדוגמה","date":1733400000,
+                "from":{"id":6,"first_name":"דנה"},"chat":{"id":22,"type":"private","first_name":"שיחה"}}""")
+            if (i == 24) message.put("reply_to_message", JSONObject().put("message_id", 800))
+            if (i == 25) message.put("reply_to_message", JSONObject().put("message_id", 1))
+                .put("quote", JSONObject().put("text", "לדוגמה"))
+            app.updates.saveMessage(bot, message, outgoing = i % 3 == 0)
+        }
+    }
+
+    private fun openConversation() {
+        click("Fixture")
+        click("שיחה")
+        await { views().filterIsInstance<EditText>().single().isEnabled }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+    }
+
+    private fun drag(view: View, dx: Int, dy: Int, end: Int = MotionEvent.ACTION_UP) {
+        val d = view.resources.displayMetrics.density
+        fun dispatch(at: Long, type: Int, x: Int, y: Int) {
+            val event = MotionEvent.obtain(0L, at, type, (20 + x) * d, (12 + y) * d, 0)
+            view.dispatchTouchEvent(event)
+            event.recycle()
+        }
+        dispatch(0, MotionEvent.ACTION_DOWN, 0, 0)
+        dispatch(60, MotionEvent.ACTION_MOVE, dx, dy)
+        dispatch(90, end, dx, dy)
+    }
+
+    @Test @Config(qualifiers = "en-rUS-w360dp-h740dp-night")
+    fun hebrewRtlSwipeThresholdCancelAndReplyOnEnglishDevice() = runScreen(::conversation, {
+        openConversation()
+        val cell = label("הודעה 2 לדוגמה").parent as ReplyCell
+        assertEquals(View.LAYOUT_DIRECTION_RTL, cell.layoutDirection)
+        assertTrue(cell.background is TelegramBubble)
+        drag(cell, 45, 0)
+        drag(cell, 75, 59)
+        drag(cell, -64, 1)
+        drag(cell, 65, 1, MotionEvent.ACTION_CANCEL)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(250))
+        assertFalse(views().any { it.contentDescription == "בטל תשובה או עריכה" })
+        drag(cell, 66, 1)
+        await { views().any { it.contentDescription == "בטל תשובה או עריכה" } }
+        assertTrue(label("תגובה: הודעה 2").isShown)
+        views().first { it.contentDescription == "בטל תשובה או עריכה" }.performClick()
+        assertFalse(views().any { it.contentDescription == "בטל תשובה או עריכה" })
+        assertEquals(0, app.sends.get())
+    })
+
+    @Test fun quotePreviewJumpsToOriginalAndMissingSourceStaysLocal() = runScreen(::conversation, {
+        openConversation()
+        val source = label("הודעה 1 לדוגמה").parent as ReplyCell
+        val count = app.accesses.get()
+        val links = views().filter { it.contentDescription?.startsWith("מעבר להודעת המקור") == true }.toList()
+        assertEquals(2, links.size)
+        links.first().performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(ShadowToast.getTextOfLatestToast().toString().contains("אינה שמורה"))
+        links.last().performClick()
+        assertNotNull(source.foreground)
+        val scroll = views().filterIsInstance<ScrollView>().single()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1800))
+        assertNull(source.foreground)
+        assertEquals(count, app.accesses.get())
+        scroll.scrollTo(0, 0)
+        assertTrue(views().first { it.contentDescription == "חזרה לתחתית השיחה" }.isShown)
+    })
+
+    @Test fun longPressQuoteSelectionSendsOnlyTheChosenWords() = runScreen(::conversation, {
+        openConversation()
+        (label("הודעה 2 לדוגמה").parent as View).performLongClick()
+        await { dialog()?.isShowing == true }
+        choose("בחירת ציטוט")
+        val form = dialog()
+        val input = form.window!!.decorView.tree().filterIsInstance<EditText>().single()
+        input.setSelection(8, 14)
+        form.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { views().filterIsInstance<EditText>().single().isEnabled }
+        assertTrue(label("תגובה: לדוגמה").isShown)
+        views().filterIsInstance<EditText>().single().setText("תשובה")
+        app.releaseSend.countDown()
+        views().first { it.contentDescription == "שלח" }.performClick()
+        await { app.sentBodies.isNotEmpty() }
+        val params = app.sentBodies.single().getJSONObject("reply_parameters")
+        assertEquals(2, params.getInt("message_id"))
+        assertEquals(8, params.getInt("quote_position"))
+        assertEquals("לדוגמה", params.getString("quote"))
+    })
+
+    @Test @Config(qualifiers = "en-rUS-w320dp-h580dp")
+    fun settingsAndAttachmentActionsStayHebrew() = runScreen(::conversation, {
+        fun assertHebrew() {
+            val list = dialog().listView
+            for (i in 0 until list.count) {
+                val item = list.getItemAtPosition(i).toString()
+                assertTrue(item, item.any { it in 'א'..'ת' })
+                assertFalse(item, item.any { it in 'A'..'Z' || it in 'a'..'z' })
+            }
+        }
+        views().first { it.contentDescription == "אפשרויות עבור Fixture" }.performClick()
+        assertHebrew()
+        dialog().dismiss()
+        openConversation()
+        views().first { it.contentDescription == "צרף או בחר אפשרות שליחה" }.performClick()
+        await { dialog()?.isShowing == true }
+        assertHebrew()
+        choose("עיצוב טקסט")
+        assertHebrew()
+        choose("סימנים")
+        views().first { it.contentDescription == "צרף או בחר אפשרות שליחה" }.performClick()
+        await { dialog()?.isShowing == true }
+        choose("פעולת צ'אט")
+        assertHebrew()
+    })
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "en-rUS-w390dp-h790dp-mdpi")
+    fun renderSyntheticConversation() = runScreen({ bot ->
+        for ((i, text) in listOf("בוקר טוב, מתי נפגשים?", "בשעה עשר ליד הכניסה הראשית",
+            "אפשר לשלוח גם את התוכנית להיום?", "כן, הנה המסמך", "תודה רבה! נתראה בקרוב").withIndex()) {
+            val message = JSONObject("""{"message_id":${i+1},"date":1733400000,"from":{"id":6,"first_name":"דנה"},
+                "chat":{"id":22,"type":"private","first_name":"דנה לוי"}}""").put("text", text)
+            if (i == 2) message.put("reply_to_message", JSONObject().put("message_id", 2))
+            if (i == 3) message.put("document", JSONObject("""{"file_id":"fixture","file_name":"תוכנית.pdf","mime_type":"application/pdf"}"""))
+            app.updates.saveMessage(bot, message, outgoing = i % 2 == 1)
+        }
+    }, {
+        fun capture(name: String) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(400))
+            val view = activity.findViewById<View>(android.R.id.content)
+            val bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+            view.draw(android.graphics.Canvas(bitmap))
+            assertTrue(bitmap.width > 250)
+            val bytes = java.io.ByteArrayOutputStream()
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, bytes)
+            java.util.Base64.getEncoder().encodeToString(bytes.toByteArray()).chunked(3000).forEachIndexed { i, part ->
+                println("BOTDECK_RENDER_${name}_${i}_$part")
+            }
+        }
+        click("Fixture")
+        capture("list")
+        click("דנה לוי")
+        await { views().filterIsInstance<EditText>().single().isEnabled }
+        capture("chat")
+        assertEquals(0, app.downloads.get())
     })
 
     private fun searchFor(query: String) {

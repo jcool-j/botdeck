@@ -152,6 +152,7 @@ internal class BotUpdates(
             .put("text", describeMessage(msg))
             .put("raw_text", msg.optString("text"))
             .put("reply_to", msg.optJSONObject("reply_to_message")?.optLong("message_id") ?: 0)
+        rec.replySource(msg)
         if (threadId > 0) {
             rec.put("thread", threadId)
             val name = msg.optJSONObject("forum_topic_created")?.optString("name")

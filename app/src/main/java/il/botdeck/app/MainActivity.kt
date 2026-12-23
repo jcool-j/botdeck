@@ -12,7 +12,6 @@ import android.graphics.PorterDuffColorFilter
 import android.graphics.drawable.LayerDrawable
 import android.animation.ValueAnimator
 import android.view.animation.PathInterpolator
-import android.view.MotionEvent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.drawable.RippleDrawable
@@ -432,7 +431,28 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             if (isChat) gravity = Gravity.BOTTOM
         }
         scroll.addView(content)
-        if (add == null) outer.addView(scroll) else {
+        if (isChat) {
+            val frame = FrameLayout(this)
+            frame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+            val bottom = iconButton("back", "חזרה לתחתית השיחה", INK, SURFACE) {
+                scroll.smoothScrollTo(0, content.height)
+            }.apply {
+                rotation = 90f
+                elevation = dp(3).toFloat()
+                visibility = View.GONE
+            }
+            frame.addView(bottom, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = dp(10); bottomMargin = dp(10)
+            })
+            fun updateBottom() {
+                val show = content.height - scroll.height - scroll.scrollY > dp(72)
+                if (show && bottom.visibility != View.VISIBLE) bottom.appear()
+                bottom.visibility = if (show) View.VISIBLE else View.GONE
+            }
+            scroll.setOnScrollChangeListener { _, _, _, _, _ -> updateBottom() }
+            content.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateBottom() }
+            outer.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
+        } else if (add != null) {
             content.setPadding(0, 0, 0, dp(92))
             val frame = FrameLayout(this)
             frame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
@@ -537,7 +557,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val danger = label.startsWith("מחק") || label.startsWith("כן, מחק") || label.startsWith("נקה היסטוריה")
         val icon = when {
             danger -> R.drawable.tg_msg_delete
-            label == "תגובה" -> R.drawable.tg_menu_reply
+            label == "תגובה" || label == "בחירת ציטוט" -> R.drawable.tg_menu_reply
             label.startsWith("העבר") -> R.drawable.tg_msg_forward
             label.startsWith("העתק") -> R.drawable.tg_msg_copy
             label.startsWith("הצמד") || label == "הסר הצמדה" -> R.drawable.tg_msg_pin
@@ -560,7 +580,19 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             if (icon != null) {
                 val settings = icon in setOf(R.drawable.tg_settings_account, R.drawable.tg_settings_data,
                     R.drawable.tg_settings_privacy, R.drawable.tg_settings_chat)
-                leading(icon, if (settings) null else if (danger) ink else MUTED, if (settings) 28 else 24)
+                if (settings) {
+                    val tile = when (icon) {
+                        R.drawable.tg_settings_account -> "#229AF0"
+                        R.drawable.tg_settings_data -> "#32B45C"
+                        R.drawable.tg_settings_privacy -> "#8A6DE0"
+                        else -> "#F39436"
+                    }
+                    val image = LayerDrawable(arrayOf(bg(Color.parseColor(tile), 8), glyph(icon, Color.WHITE)))
+                    image.setLayerInset(1, dp(3), dp(3), dp(3), dp(3))
+                    image.setBounds(0, 0, dp(30), dp(30))
+                    setCompoundDrawablesRelative(image, null, null, null)
+                    compoundDrawablePadding = dp(12)
+                } else leading(icon, if (danger) ink else MUTED)
             }
         }
     }
@@ -611,7 +643,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val chats = store.chats(bot.optLong("id"))
             val title = bot.optString("name", "בוט")
             val locked = bot.optBoolean("credentials_unavailable")
-            val sub = if (locked) "הטוקן לא זמין · חבר מחדש" else "@${bot.optString("username")}  ·  ${chats.size} צ'אטים"
+            val handle = bot.optString("username").takeIf { it.isNotBlank() }?.let { "@$it  ·  " }.orEmpty()
+            val sub = if (locked) "הטוקן לא זמין · חבר מחדש" else "$handle${chats.size} צ׳אטים"
             content.addView(listRow(title, sub, bot.optLong("id"),
                 status = if (locked) null else connectionLabel(bot),
                 action = { if (locked) addBotDialog() else showChats(bot) }, more = { botActions(bot) }))
@@ -647,7 +680,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         draft = Composer("", 0); activeInput = null
         val content = screen(bot.optString("name"), back = { showBots() },
             actions = listOf("＋ הוסף צ'אט" to { addChatDialog(bot) }, "ניהול הבוט" to { botActions(bot) }),
-            subtitle = "@${bot.optString("username")}", avatarId = bot.optLong("id"), onIdentity = {
+            subtitle = bot.optString("username").takeIf { it.isNotBlank() }?.let { "@$it" } ?: "הצ׳אטים שלי", avatarId = bot.optLong("id"), onIdentity = {
                 menu("החלפת בוט", store.bots().map { other ->
                     "${other.optString("name")} · @${other.optString("username")}" to {
                         if (other.optBoolean("credentials_unavailable")) addBotDialog() else showChats(other)
@@ -735,36 +768,43 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
     private fun msgClock(sec: Long): String = if (sec <= 0) "" else SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(sec * 1000))
-    // Telegram's horizontal reply gesture, mirrored for RTL. Vertical scrolling stays with the parent.
-    @Suppress("ClickableViewAccessibility") // Also available in the accessible long-press menu.
-    private fun View.swipeReply(reply: () -> Unit) {
-        var x = 0f
-        var y = 0f
-        var dragging = false
-        setOnTouchListener { v, event ->
-            val dx = event.rawX - x
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { x = event.rawX; y = event.rawY; dragging = false }
-                MotionEvent.ACTION_MOVE -> {
-                    if (!dragging && dx > dp(12) && dx > kotlin.math.abs(event.rawY - y) * 2) {
-                        dragging = true
-                        v.cancelLongPress()
-                        v.parent.requestDisallowInterceptTouchEvent(true)
-                    }
-                    if (dragging) v.translationX = dx.coerceIn(0f, dp(76).toFloat())
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (dragging) {
-                    v.parent.requestDisallowInterceptTouchEvent(false)
-                    v.isPressed = false
-                    if (ValueAnimator.areAnimatorsEnabled()) v.animate().translationX(0f).setDuration(180).setInterpolator(easeOut).start()
-                    else v.translationX = 0f
-                    if (event.actionMasked == MotionEvent.ACTION_UP && dx >= dp(56)) reply()
-                    dragging = false
-                    return@setOnTouchListener true
-                }
-            }
-            dragging
+    private fun startReply(bot: JSONObject, chat: JSONObject, message: JSONObject) {
+        draft.reply = message
+        draft.edit = null
+        showChat(bot, chat)
+        activeInput?.requestFocus()
+    }
+
+    private fun chooseQuote(bot: JSONObject, chat: JSONObject, m: JSONObject) {
+        val owner = draft
+        val source = input("בחירת ציטוט", multi = true).apply {
+            setText(m.quotableText())
+            keyListener = null
+            setTextIsSelectable(true)
+            maxLines = 10
+            contentDescription = "טקסט המקור לבחירת ציטוט"
         }
+        dialog("בחירת ציטוט", form(tv("לחצו לחיצה ארוכה וסמנו את הקטע לתגובה", 14f, MUTED), source), "ציטוט") {
+            if (draft !== owner || !store.isCurrent(bot)) return@dialog
+            startReply(bot, chat, m.withQuote(minOf(source.selectionStart, source.selectionEnd),
+                maxOf(source.selectionStart, source.selectionEnd)))
+        }
+    }
+
+    private fun revealMessage(content: LinearLayout, id: Long) {
+        if (root !== content) return
+        val target = if (id > 0) content.findViewWithTag<View>(id) else null
+        if (target == null) {
+            toast("הודעת המקור אינה שמורה במכשיר בשיחה ובנושא האלה. לבוט אין גישה להיסטוריה המלאה.")
+            return
+        }
+        val scroll = content.parent as ScrollView
+        val inset = ((scroll.height - target.height) / 2).coerceAtLeast(dp(8))
+        scroll.smoothScrollTo(0, (target.top - inset).coerceAtLeast(0))
+        val tint = bg(0x55229AF0, 16)
+        target.foreground = tint
+        target.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
+        target.postDelayed({ if (target.foreground === tint) target.foreground = null }, 1500)
     }
 
     private fun renderMessages(bot: JSONObject, chat: JSONObject, content: LinearLayout, scrollToEnd: Boolean) {
@@ -811,7 +851,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 dayFmt.format(Date(other.optLong("date") * 1000)) == day
             val above = adjacent(msgs.getOrNull(index - 1))
             val below = adjacent(msgs.getOrNull(index + 1))
-            val bubble = LinearLayout(this).apply {
+            val bubble = ReplyCell(this).apply {
+                if (m.optLong("id") > 0) tag = m.optLong("id")
                 orientation = LinearLayout.VERTICAL
                 minimumWidth = dp(56)
                 background = if (service) bg(SERVICE, 16) else TelegramBubble(if (out) OUT else IN,
@@ -825,12 +866,30 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             if (group && !out && !service && !above) bubble.addView(tv(m.optString("from"), 14f, TEAL, true).apply {
                 maxWidth = width; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
             }, bubbleText())
-            if (m.optLong("reply_to") != 0L) bubble.addView(tv(byId[m.optLong("reply_to")]?.optString("text")?.take(100)
-                ?: "תגובה להודעה", 13f, TEAL).apply {
-                maxWidth = width; maxLines = 2; ellipsize = TextUtils.TruncateAt.END
-                background = bg(color("#190E76A8", "#1A9BD7F7"), 6)
-                setPadding(dp(7), dp(2), dp(7), dp(3))
-            }, bubbleText())
+            val sourceId = if (m.optBoolean("external_reply")) 0L else m.optLong("reply_to")
+            if (sourceId > 0 || m.has("quote") || m.optBoolean("external_reply")) {
+                val source = byId[sourceId]
+                val snippet = m.optString("quote").ifBlank { source?.optString("text").orEmpty() }
+                    .ifBlank { "תגובה להודעה" }.take(140)
+                val sender = source?.optString("from").orEmpty().ifBlank { "הודעת המקור" }
+                bubble.addView(tv("$sender\n$snippet", 14f,
+                    if (dark && out) Color.WHITE else TEAL, true).apply {
+                    maxWidth = width
+                    maxLines = 3
+                    ellipsize = TextUtils.TruncateAt.END
+                    minimumHeight = dp(48)
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    background = touch(color("#150E76A8", "#225BC1FF"), 7)
+                    setCompoundDrawablesRelative(bg(currentTextColor, 2).apply {
+                        setBounds(0, 0, dp(3), dp(34))
+                    }, null, null, null)
+                    compoundDrawablePadding = dp(7)
+                    setPaddingRelative(dp(4), dp(3), dp(8), dp(3))
+                    contentDescription = "מעבר להודעת המקור · $sender · $snippet"
+                    setOnClickListener { revealMessage(content, sourceId) }
+                    setOnLongClickListener { bubble.performLongClick() }
+                }, bubbleText())
+            }
             bubble.addView(tv(m.optString("text"), if (service) 13f else 16f, if (service) Color.WHITE else INK).apply {
                 maxWidth = width; textDirection = View.TEXT_DIRECTION_FIRST_STRONG_RTL; textAlignment = View.TEXT_ALIGNMENT_TEXT_START
             }, bubbleText())
@@ -856,14 +915,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             })
             if (m.optLong("id") > 0) {
                 bubble.isFocusable = true
-                if (!service) bubble.swipeReply {
-                    withAccess(bot, chat) { access ->
-                        if (access.canSend(SendKind.TEXT)) {
-                            draft.reply = m
-                            draft.edit = null
-                            showChat(bot, chat)
-                            activeInput?.requestFocus()
-                        } else toast("אין הרשאה להשיב בצ׳אט")
+                if (!service) bubble.onReply = {
+                    if (root === content) withAccess(bot, chat) { access ->
+                        if (access.canSend(SendKind.TEXT)) startReply(bot, chat, m)
+                        else toast("אין הרשאה להשיב בצ׳אט")
                     }
                 }
                 bubble.setOnLongClickListener { messageActions(bot, chat, m); true }
@@ -965,7 +1020,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         refreshChatWallpaper(wallpaperChat(bot, chat))
         renderMessages(bot, chat, content, true)
         // compose bar appended to outer layout
-        val outer = content.parent.parent as LinearLayout
+        val outer = content.parent.parent.parent as LinearLayout
         if (chat.isForum()) {
             val labels = topicLabels(store.messages(bot.getLong("id"), chat.getLong("id")))
             val label = labels[draft.threadId] ?: "נושא ‎#${draft.threadId}"
@@ -992,7 +1047,12 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (showingContext) outer.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(SURFACE)
             setPaddingRelative(dp(14), 0, dp(4), 0)
-            addView(tv(if (draft.edit != null) "עריכת הודעה" else "תגובה: ${draft.reply?.optString("text")?.take(60)}", 13f, TEAL, true).apply {
+            val reply = draft.reply
+            val snippet = reply?.optJSONObject("selection")?.optString("quote") ?: reply?.optString("text")
+            addView(tv(if (draft.edit != null) "עריכת הודעה" else "תגובה: ${snippet?.take(100)}", 14f, TEAL, true).apply {
+                minimumHeight = dp(48)
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                if (reply != null) setOnClickListener { revealMessage(content, reply.optLong("id")) }
                 leading(if (draft.edit == null) R.drawable.tg_menu_reply else R.drawable.tg_msg_edit)
                 setPaddingRelative(0, dp(6), dp(6), dp(6)); maxLines = 2; ellipsize = TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -1308,6 +1368,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             putString("revision", currentBot?.optString("credential_revision"))
             putBoolean("silent", draft.silent)
             putLong("reply", draft.reply?.optLong("id") ?: 0)
+            // Never put private text in instance state. Cancel if a selected quote was lost.
+            putBoolean("quoted", draft.reply?.has("selection") == true)
         }
         try {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -1356,6 +1418,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         val owner = draft
         val reply = owner.reply?.takeIf { it.optLong("id") == pending.getLong("reply") }
+        val selection = if (pending.getBoolean("quoted")) reply?.optJSONObject("selection") else null
+        if (pending.getBoolean("quoted") && selection == null) {
+            toast("הקובץ לא נשלח. יש לבחור שוב את הציטוט.")
+            return
+        }
         val method = pending.getString("method") ?: return
         val field = when (method) {
             "sendPhoto" -> "photo"; "sendVideo" -> "video"; "sendAudio" -> "audio"
@@ -1378,7 +1445,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 }
             }
             val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-            val extra = messageParameters(chat.getLong("id"), pending.getBoolean("silent"), pending.getLong("reply")).withThread(owner.threadId)
+            val extra = messageParameters(chat.getLong("id"), pending.getBoolean("silent"), pending.getLong("reply"), selection).withThread(owner.threadId)
             val res = contentResolver.openInputStream(uri)?.use {
                 api(bot).upload(method, field, name, mime, it, extra)
             } ?: throw ApiException("לא ניתן לקרוא את הקובץ")
@@ -1399,7 +1466,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val cid = chat.optLong("id")
             fun params() = JSONObject().put("chat_id", cid).put("message_id", id)
             val items = mutableListOf<Pair<String, () -> Unit>>()
-            if (access.canSend(SendKind.TEXT)) items.add("תגובה" to { draft.reply = m; draft.edit = null; showChat(bot, chat) })
+            if (access.canSend(SendKind.TEXT)) {
+                items.add("תגובה" to { startReply(bot, chat, m) })
+                if (m.quotableText().isNotBlank()) items.add("בחירת ציטוט" to { chooseQuote(bot, chat, m) })
+            }
             val canEdit = m.optBoolean("outgoing") && m.optString("raw_text").isNotEmpty() && access.canSend(SendKind.TEXT)
             if (canEdit) items.add("עריכה" to { draft.edit = m; draft.editText = m.optString("raw_text"); draft.reply = null; showChat(bot, chat) })
             if (access.allows(ChatOp.PIN) && !m.optBoolean("service")) {

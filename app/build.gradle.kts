@@ -25,3 +25,14 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
 }
+
+tasks.withType<Test>().configureEach {
+    testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    addTestOutputListener { descriptor, event ->
+        if (descriptor.name == "renderSyntheticConversation" && event.message.startsWith("BOTDECK_RENDER_"))
+            logger.lifecycle(event.message.trim())
+    }
+    afterSuite(KotlinClosure2<org.gradle.api.tasks.testing.TestDescriptor, org.gradle.api.tasks.testing.TestResult, Unit>({ suite, result ->
+        if (suite.parent == null) logger.lifecycle("BotDeck tests: ${result.testCount}, failed: ${result.failedTestCount}")
+    }))
+}
