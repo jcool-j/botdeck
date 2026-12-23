@@ -121,9 +121,11 @@ internal class BotUpdates(
         store.saveChats(botId, chats.sortedByDescending { it.optLong("last_seen") })
     }
 
-    fun saveMessage(bot: JSONObject, msg: JSONObject, outgoing: Boolean = false, notify: Boolean = true) = synchronized(store) {
+    fun saveMessage(bot: JSONObject, msg: JSONObject, outgoing: Boolean = false, notify: Boolean = true, sentThread: Long = 0) = synchronized(store) {
         if (!store.isCurrent(bot)) return@synchronized
         val chat = msg.optJSONObject("chat") ?: return@synchronized
+        val threadId = forumThread(msg).takeIf { it > 0 } ?: sentThread
+        if (threadId > 0) chat.put("is_forum", true)
         rememberChat(bot, chat)
         val botId = bot.optLong("id"); val chatId = chat.optLong("id")
         val msgs = store.messages(botId, chatId)
@@ -150,6 +152,12 @@ internal class BotUpdates(
             .put("text", describeMessage(msg))
             .put("raw_text", msg.optString("text"))
             .put("reply_to", msg.optJSONObject("reply_to_message")?.optLong("message_id") ?: 0)
+        if (threadId > 0) {
+            rec.put("thread", threadId)
+            val name = msg.optJSONObject("forum_topic_created")?.optString("name")
+                ?: msg.optJSONObject("forum_topic_edited")?.optString("name")
+            if (!name.isNullOrBlank()) rec.put("topic_name", name).put("text", "נושא: $name")
+        }
         if (!rec.optBoolean("outgoing")) incomingMedia(msg)?.let { rec.put("media", it) }
         val idx = msgs.indexOfFirst { it.optLong("id") == rec.optLong("id") && it.optLong("id") != 0L }
         if (idx >= 0) {
@@ -232,6 +240,7 @@ internal class BotUpdates(
                 val cq = u.getJSONObject("callback_query")
                 val msg = cq.optJSONObject("message") ?: return null
                 return message(JSONObject().put("chat", msg.getJSONObject("chat"))
+                    .put("is_topic_message", msg.optBoolean("is_topic_message")).withThread(forumThread(msg))
                     .put("date", System.currentTimeMillis() / 1000)
                     .put("text", "🔘 ${userName(cq.optJSONObject("from"))} לחץ: ${cq.optString("data")}")
                     .put("message_id", 0))

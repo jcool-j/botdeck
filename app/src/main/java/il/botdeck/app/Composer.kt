@@ -5,7 +5,7 @@ import org.json.JSONObject
 import java.net.URI
 
 /** Kept only in memory across configuration changes, never serialized into saved state. */
-internal class Composer(val revision: String, val chatId: Long) {
+internal class Composer(val revision: String, val chatId: Long, val threadId: Long = 0) {
     var text = ""
     var reply: JSONObject? = null
     var editText = ""
@@ -14,7 +14,7 @@ internal class Composer(val revision: String, val chatId: Long) {
     var silent = false
     var sending = false
 
-    fun parameters(): JSONObject = messageParameters(chatId, silent, reply?.optLong("id") ?: 0)
+    fun parameters(): JSONObject = messageParameters(chatId, silent, reply?.optLong("id") ?: 0).withThread(threadId)
 }
 
 internal fun messageParameters(chatId: Long, silent: Boolean, replyId: Long) = JSONObject().apply {

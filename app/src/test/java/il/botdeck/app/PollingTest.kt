@@ -231,6 +231,26 @@ class PollingTest {
         assertTrue(store.search(bot, "כתוב").isEmpty())
     }
 
+    @Test fun topicsFromDifferentBotsAndChatsAreIsolated() {
+        val store = openStore()
+        val first = store.saveBot(me, "7:fixture")
+        val second = store.saveBot(JSONObject().put("id", 77), "77:fixture")
+        val updates = worker(store)
+        fun topic(bot: JSONObject, chatId: Long, title: String) {
+            val chat = JSONObject().put("id", chatId).put("type", "supergroup").put("is_forum", true)
+            updates.saveMessage(bot, JSONObject().put("chat", chat).put("message_id", 21)
+                .put("message_thread_id", 21).put("forum_topic_created", JSONObject().put("name", title)))
+        }
+        topic(first, -10, "צוות")
+        topic(first, -11, "פניות")
+        topic(second, -10, "כספים")
+        assertTrue(topicLabels(store.messages(7, -10)).getValue(21L).startsWith("צוות"))
+        assertTrue(topicLabels(store.messages(7, -11)).getValue(21L).startsWith("פניות"))
+        assertTrue(topicLabels(store.messages(77, -10)).getValue(21L).startsWith("כספים"))
+        assertEquals(21L, store.search(first, "צוות").single().threadId)
+        assertTrue(store.search(first, "כספים").isEmpty())
+    }
+
     @Test fun handlerFailureDiscardsStagedEdits() {
         val store = openStore()
         val bot = store.saveBot(me, "7:fixture")

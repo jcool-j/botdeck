@@ -83,6 +83,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (!it.canSend(kind)) throw ApiException("לבוט אין הרשאת שליחה מתאימה בצ'אט")
     }
     private fun withAccess(bot: JSONObject, chat: JSONObject, show: (ChatAccess) -> Unit) {
+        val owner = draft
         val screenBot = currentBot?.optLong("id")
         val screenChat = currentChat?.optLong("id")
         bgTask {
@@ -91,7 +92,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 ChatAccess(ChatKind.UNKNOWN)
             }
             post {
-                if (store.isCurrent(bot) && currentBot?.optLong("id") == screenBot && currentChat?.optLong("id") == screenChat) show(access)
+                if (owner === draft && store.isCurrent(bot) && currentBot?.optLong("id") == screenBot && currentChat?.optLong("id") == screenChat) show(access)
             }
             null
         }
@@ -208,7 +209,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 currentBot = restoreBot
                 currentChat = restoreChat
             }
-            showChat(restoreBot, restoreChat)
+            showChat(restoreBot, restoreChat, threadId = savedInstanceState?.getLong("active_thread") ?: 0)
         }
         else if (restoreBot != null) showChats(restoreBot) else showBots()
         if (savedInstanceState?.getBoolean("wallpaper_gallery_open") == true) pendingWallpaper = activeWallpaperChat()
@@ -233,6 +234,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         super.onSaveInstanceState(outState)
         currentBot?.let { outState.putLong("active_bot", it.optLong("id")) }
         currentChat?.let { outState.putLong("active_chat", it.optLong("id")) }
+        outState.putLong("active_thread", draft.threadId)
         outState.putBundle("upload", pendingUpload)
         outState.putBoolean("wallpaper_gallery_open", pendingWallpaper != null)
     }
@@ -521,9 +523,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         chats.forEach { chat ->
             val msgs = store.messages(bot.optLong("id"), chat.optLong("id"))
             val last = msgs.lastOrNull()
-            val preview = last?.optString("text")?.replace('\n', ' ')?.ifBlank { null } ?: chatKindLabel(chat)
+            val topic = last?.optLong("thread") ?: 0L
+            val preview = (if (topic > 0) "‎#$topic · " else "") + (last?.optString("text")?.replace('\n', ' ')?.ifBlank { null } ?: chatKindLabel(chat))
             content.addView(listRow(chatTitle(chat), preview, chat.optLong("id"),
-                last?.let { msgClock(it.optLong("date")) }, action = { showChat(bot, chat) }, more = { chatActions(bot, chat) }))
+                last?.let { msgClock(it.optLong("date")) }, action = { showChat(bot, chat, threadId = topic) }, more = { chatActions(bot, chat) }))
         }
     }
 
@@ -539,7 +542,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     if (currentBot !== bot || currentChat != null || !store.isCurrent(bot)) return@post
                     if (hits.isEmpty()) toast("לא נמצאו תוצאות במכשיר")
                     else menu("תוצאות במכשיר", hits.map { hit -> hit.label to {
-                        showChat(bot, hit.chat, localOnly = true, focusId = hit.messageId)
+                        showChat(bot, hit.chat, localOnly = true, focusId = hit.messageId, threadId = hit.threadId)
                     } })
                 }
                 null
@@ -587,6 +590,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val nearEnd = content.height - scroll.height - previousY <= dp(72)
         content.removeAllViews()
         val msgs = store.messages(bot.optLong("id"), chat.optLong("id"))
+            .filter { it.optLong("thread") == draft.threadId }
         if (msgs.isEmpty()) content.addView(tv("עדיין אין הודעות", 14f, INK).apply {
             background = bg(if (dark) OUT else WALL_ACCENT, 14)
             setPadding(dp(14), dp(5), dp(14), dp(5))
@@ -729,11 +733,17 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
+    private fun chooseTopic(bot: JSONObject, chat: JSONObject, select: (Long, String) -> Unit) {
+        val labels = topicLabels(store.messages(bot.getLong("id"), chat.getLong("id")))
+        menu("נושאים מהודעות שנשמרו במכשיר", labels.map { (id, label) -> label to { select(id, label) } })
+    }
+
     private fun showChat(bot: JSONObject, chat: JSONObject, keepScroll: Boolean = false,
-                         localOnly: Boolean = false, focusId: Long? = null) {
+                         localOnly: Boolean = false, focusId: Long? = null, threadId: Long = 0) {
         val sameChat = currentBot?.optLong("id") == bot.optLong("id") && currentChat?.optLong("id") == chat.optLong("id")
         if (keepScroll && sameChat) { root?.let { renderMessages(bot, chat, it, false) }; return }
-        if (!sameChat) draft = Composer(bot.getString("credential_revision"), chat.getLong("id"))
+        if (!sameChat) draft = Composer(bot.getString("credential_revision"), chat.getLong("id"),
+            if (chat.isForum()) threadId else 0)
         currentBot = bot; currentChat = chat
         val content = screen(chatTitle(chat), back = { showChats(bot) },
             actions = listOf("רקע הצ'אט" to { if (!savingWallpaper) showWallpaperPicker(wallpaperChat(bot, chat)) },
@@ -743,6 +753,25 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         renderMessages(bot, chat, content, true, focusId)
         // compose bar appended to outer layout
         val outer = content.parent.parent as LinearLayout
+        if (chat.isForum()) {
+            val labels = topicLabels(store.messages(bot.getLong("id"), chat.getLong("id")))
+            val label = labels[draft.threadId] ?: "נושא ‎#${draft.threadId}"
+            val topics = btn("בחירת נושא · $label", false) {
+                chooseTopic(bot, chat) { id, _ ->
+                    if (id != draft.threadId) {
+                        fun switch() {
+                            draft = Composer(bot.getString("credential_revision"), chat.getLong("id"), id)
+                            showChat(bot, chat, localOnly = localOnly)
+                        }
+                        if (draft.text.isNotEmpty() || draft.edit != null || draft.reply != null)
+                            menu("לעבור נושא ולוותר על הטיוטה הנוכחית?", listOf("מעבר נושא" to { switch() }))
+                        else switch()
+                    }
+                }
+            }
+            topics.layoutParams.width = ViewGroup.LayoutParams.MATCH_PARENT
+            outer.addView(topics, 1)
+        }
         showingContext = draft.reply != null || draft.edit != null
         if (showingContext) outer.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(SURFACE)
@@ -825,7 +854,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 val method = if (edit == null) "sendMessage" else "editMessageText"
                 val res = api(bot).callObj(method, params)
                 sent = true
-                updates.saveMessage(bot, res, outgoing = true)
+                updates.saveMessage(bot, res, outgoing = true, sentThread = owner.threadId)
             } finally {
                 // Use the application dispatcher so a rotation cannot leave a draft permanently busy.
                 app.finishSend(owner, sent, text, edit, reply)
@@ -874,11 +903,12 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             draft.silent = !draft.silent; toast(if (draft.silent) "שליחה שקטה פעילה" else "שליחה שקטה כבויה")
         }
         if (access.kind != ChatKind.CHANNEL) add(SendKind.TEXT, "פעולת צ'אט (מקליד…)") {
+            val threadId = draft.threadId
             menu("פעולה", listOf("typing", "upload_photo", "upload_document", "record_voice", "find_location").map { action ->
                 action to { bgTask {
                     if (requireSend(bot, chat, SendKind.TEXT).kind == ChatKind.CHANNEL)
                         throw ApiException("פעולות הקלדה אינן זמינות בערוצים")
-                    api(bot).callBool("sendChatAction", JSONObject().put("chat_id", chat.optLong("id")).put("action", action)); null
+                    api(bot).callBool("sendChatAction", JSONObject().put("chat_id", chat.optLong("id")).withThread(threadId).put("action", action)); null
                 } }
             })
         }
@@ -1048,6 +1078,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             putString("method", method)
             putLong("bot", target.botId)
             putLong("chat", target.chatId)
+            putLong("thread", draft.threadId)
             putString("revision", currentBot?.optString("credential_revision"))
             putBoolean("silent", draft.silent)
             putLong("reply", draft.reply?.optLong("id") ?: 0)
@@ -1092,7 +1123,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val bot = currentBot ?: return
         val chat = currentChat ?: return
         if (uri.scheme != "content" || pending.getLong("bot") != bot.optLong("id") ||
-            pending.getLong("chat") != chat.optLong("id") ||
+            pending.getLong("chat") != chat.optLong("id") || pending.getLong("thread") != draft.threadId ||
             pending.getString("revision") != bot.optString("credential_revision")) {
             toast("הקובץ לא נשלח. יש לבחור אותו שוב בצ'אט המתאים.")
             return
@@ -1121,11 +1152,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 }
             }
             val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-            val extra = messageParameters(chat.getLong("id"), pending.getBoolean("silent"), pending.getLong("reply"))
+            val extra = messageParameters(chat.getLong("id"), pending.getBoolean("silent"), pending.getLong("reply")).withThread(owner.threadId)
             val res = contentResolver.openInputStream(uri)?.use {
                 api(bot).upload(method, field, name, mime, it, extra)
             } ?: throw ApiException("לא ניתן לקרוא את הקובץ")
-            updates.saveMessage(bot, res, outgoing = true)
+            updates.saveMessage(bot, res, outgoing = true, sentThread = owner.threadId)
             app.finishAttachment(owner, reply)
             "נשלח ✅"
         }
@@ -1204,17 +1235,21 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                         toast("אין הרשאה מאומתת לשליחה לצ'אט הזה")
                         return@withAccess
                     }
-                    menu("$action אל $label?", listOf(action to { bgTask {
-                        requireSend(bot, target, kind)
-                        val source = accessNow(bot, chat)
-                        if (source.protectedChat || source.directMessages || source.kind == ChatKind.UNKNOWN)
-                            throw ApiException("לא ניתן לשתף את התוכן")
-                        val res = api(bot).callObj(if (copy) "copyMessage" else "forwardMessage", JSONObject()
-                            .put("chat_id", target.getLong("id")).put("from_chat_id", chat.getLong("id"))
-                            .put("message_id", m.getLong("id")))
-                        if (!copy) updates.saveMessage(bot, res, outgoing = true)
-                        if (copy) "הועתק" else "הועבר"
-                    } }))
+                    fun confirm(threadId: Long, topic: String) {
+                        menu("$action אל $label$topic?", listOf(action to { bgTask {
+                            requireSend(bot, target, kind)
+                            val source = accessNow(bot, chat)
+                            if (source.protectedChat || source.directMessages || source.kind == ChatKind.UNKNOWN)
+                                throw ApiException("לא ניתן לשתף את התוכן")
+                            val params = JSONObject().put("chat_id", target.getLong("id")).withThread(threadId)
+                                .put("from_chat_id", chat.getLong("id")).put("message_id", m.getLong("id"))
+                            val res = api(bot).callObj(if (copy) "copyMessage" else "forwardMessage", params)
+                            if (!copy) updates.saveMessage(bot, res, outgoing = true, sentThread = threadId)
+                            if (copy) "הועתק" else "הועבר"
+                        } }))
+                    }
+                    if (target.isForum()) chooseTopic(bot, target) { id, name -> confirm(id, " · $name") }
+                    else confirm(0, "")
                 }
             }
         })
@@ -1486,7 +1521,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         bgTask {
             requireSend(bot, chat, kind)
             val res = api(bot).callObj(method, params)
-            updates.saveMessage(bot, res, outgoing = true)
+            updates.saveMessage(bot, res, outgoing = true, sentThread = owner.threadId)
             app.finishAttachment(owner, reply)
             null
         }

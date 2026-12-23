@@ -5,6 +5,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ComposerTest {
+    @Test fun onlyForumMessagesSelectThreadsAndRegularSendsStayUnchanged() {
+        val message = JSONObject("""{"chat":{"type":"supergroup"},"message_thread_id":27}""")
+        assertEquals(0L, forumThread(message))
+        message.put("is_topic_message", true)
+        assertEquals(27L, forumThread(message))
+        message.getJSONObject("chat").put("type", "private")
+        assertEquals(0L, forumThread(message))
+        val draft = Composer("fixture", -100, 27)
+        draft.reply = JSONObject().put("id", 5)
+        assertEquals(27L, draft.parameters().getLong("message_thread_id"))
+        assertEquals(5L, draft.parameters().getJSONObject("reply_parameters").getLong("message_id"))
+        assertFalse(Composer("fixture", -100).parameters().has("message_thread_id"))
+        assertFalse(Composer("other", 7).parameters().has("message_thread_id"))
+    }
+
+
     @Test fun silentAndReplyAreSnapshots() {
         val state = Composer("fixture", -22)
         state.silent = true

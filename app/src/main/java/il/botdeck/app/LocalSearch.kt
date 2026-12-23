@@ -8,7 +8,7 @@ private val spaces = Regex("\\s+")
 internal fun searchKey(value: String) = Normalizer.normalize(value, Normalizer.Form.NFD)
     .replace(marks, "").replace(spaces, " ").trim().lowercase()
 
-internal data class LocalHit(val chat: JSONObject, val messageId: Long?, val preview: String) {
+internal data class LocalHit(val chat: JSONObject, val messageId: Long?, val preview: String, val threadId: Long = 0) {
     val label get() = chatTitle(chat).take(60) + if (messageId == null) " · צ׳אט" else "\n$preview"
 }
 
@@ -34,7 +34,7 @@ internal fun Store.search(bot: JSONObject, input: String): List<LocalHit> {
             if (index < 0) continue
             val start = (index - 24).coerceAtLeast(0)
             val preview = (if (start > 0) "…" else "") + text.drop(start).take(96).replace('\n', ' ')
-            hits.add(LocalHit(chat, messageId, preview))
+            hits.add(LocalHit(chat, messageId, preview, m.optLong("thread")))
             if (hits.size >= 100) return hits
         }
     }

@@ -7,7 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-private val chatFields = listOf("id", "type", "title", "first_name", "last_name", "username", "bot_blocked", "last_seen")
+private val chatFields = listOf("id", "type", "title", "first_name", "last_name", "username", "bot_blocked", "last_seen", "is_forum")
 
 /** Never cache ChatFullInfo, which can include an invite link, bio, location and pinned message. */
 internal fun chatSummary(chat: JSONObject): JSONObject = JSONObject().apply {
