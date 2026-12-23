@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.BotDeck" parent="Theme.Material3.DayNight.NoActionBar">
-        <item name="colorPrimary">#0E7C86</item>
-        <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorSecondary">#F2A65A</item>
-        <item name="android:windowBackground">#F4F7F7</item>
+        <item name="colorPrimary">@color/botdeck_accent</item>
+        <item name="colorSecondary">@color/botdeck_accent</item>
+        <item name="android:colorAccent">@color/botdeck_accent</item>
+        <item name="android:windowBackground">@color/botdeck_window</item>
         <item name="android:fontFamily">sans</item>
     </style>
+    <color name="botdeck_accent">#1686B8</color>
+    <color name="botdeck_window">#FFFFFF</color>
 </resources>
