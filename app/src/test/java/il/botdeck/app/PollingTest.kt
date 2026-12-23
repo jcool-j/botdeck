@@ -1,0 +1,206 @@
+package il.botdeck.app
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = OfflineApp::class)
+class PollingTest {
+    private val app get() = RuntimeEnvironment.getApplication()
+    private val prefs get() = app.getSharedPreferences("botdeck", Context.MODE_PRIVATE)
+    private val cipher = object : BotTokenCipher {
+        override fun encrypt(botId: Long, token: String) = "box"
+        override fun decrypt(botId: Long, box: String) = "7:fixture"
+    }
+    private val me = JSONObject("""{"id":7,"first_name":"Fixture"}""")
+    private val day = 86_400_000L
+    private var now = PollTime(1000 * day, 5 * day)
+    private var diskFull = false
+    private fun openStore() = Store(app, cipher, { now }) { editor ->
+        if (diskFull) {
+            editor.apply() // Like Android on commit failure, memory already reflects the edit.
+            false
+        } else editor.commit()
+    }
+
+    private val queue = mutableListOf<Long>()
+    private val offsets = mutableListOf<Long?>()
+    private val acknowledged = mutableListOf<Long>()
+    private var beforeResponse: () -> Unit = {}
+    private var events = 0
+
+    /** Model Telegram's destructive acknowledgement before the response can reach the client. */
+    private fun worker(store: Store) = BotUpdates(store, { token ->
+        TelegramApi(token) { target ->
+            object : HttpURLConnection(target) {
+                val body = ByteArrayOutputStream()
+                override fun connect() = Unit
+                override fun usingProxy() = false
+                override fun disconnect() = Unit
+                override fun getResponseCode() = 200
+                override fun getOutputStream() = body
+                override fun getInputStream(): java.io.InputStream {
+                    assertTrue(target.path.endsWith("/getUpdates"))
+                    val params = JSONObject(body.toString("UTF-8"))
+                    val offset = if (params.has("offset")) params.getLong("offset") else null
+                    offsets.add(offset)
+                    if (offset != null) {
+                        assertTrue(offset >= 0)
+                        acknowledged.addAll(queue.filter { it < offset })
+                        queue.removeAll { it < offset }
+                    }
+                    val updates = JSONArray(queue.map { id ->
+                        JSONObject().put("update_id", id).put("message", JSONObject()
+                            .put("chat", JSONObject().put("id", 22))
+                            .put("message_id", id).put("text", "fixture-$id"))
+                    })
+                    beforeResponse()
+                    return JSONObject().put("ok", true).put("result", updates).toString().byteInputStream()
+                }
+            }
+        }
+    }, { _, _, _ -> events++ }, {})
+
+    private fun expectNewSequence(store: Store, bot: JSONObject) {
+        val polling = worker(store)
+        queue.addAll(listOf(1200L, 1201L))
+        polling.pollOnce(bot)
+        assertEquals(listOf<Long?>(null), offsets)
+        assertTrue(acknowledged.isEmpty())
+        assertEquals(listOf(1200L, 1201L), store.messages(7, 22).map { it.getLong("id") })
+        polling.pollOnce(bot)
+        assertEquals(listOf(null, 1202L), offsets)
+        assertEquals(2, events)
+        assertEquals(listOf(1200L, 1201L), acknowledged)
+        assertTrue(queue.isEmpty())
+    }
+
+    @Test fun legacyHighIdWithoutTimeNeverConfirmsNewSequence() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        prefs.edit().putLong("offset_7", 900000).commit()
+        expectNewSequence(store, bot)
+    }
+
+    @Test fun emptyPollsDoNotExtendLifetimeAfterEightDays() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        store.recordUpdate(bot, 900000) {}
+        val handled = now.wall
+        val polling = worker(store)
+        repeat(16) {
+            now = PollTime(now.wall + day / 2, now.elapsed + day / 2)
+            polling.pollOnce(bot)
+            if (it == 0) {
+                assertEquals(900001L, offsets.last())
+                assertEquals(handled, prefs.getLong("offset_time_7", 0))
+            } else assertNull(offsets.last())
+        }
+        offsets.clear()
+        expectNewSequence(openStore(), bot)
+    }
+
+    @Test fun staleHighIdAfterOfflineGap() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        store.recordUpdate(bot, 900000) {}
+        now = PollTime(now.wall + 8 * day, now.elapsed + 8 * day)
+        expectNewSequence(openStore(), bot)
+    }
+
+    @Test fun inconsistentClocksNeverReviveAnOldCursor() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        val initial = now
+        for (jump in listOf(now.copy(wall = now.wall - 1), now.copy(wall = now.wall + 600000),
+                now.copy(elapsed = 0), now.copy(elapsed = now.elapsed + 8 * day))) {
+            store.recordUpdate(bot, 900000) {}
+            now = jump
+            worker(store).pollOnce(bot)
+            assertNull(offsets.last())
+            now = initial
+            assertNull(store.nextOffset(bot))
+        }
+    }
+
+    @Test fun restartDuplicateAndLostResponseAfterConfirmation() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        queue.addAll(listOf(40L, 40L, 41L))
+        worker(store).pollOnce(bot)
+        assertEquals(2, events)
+        val restored = openStore()
+        val current = restored.bots().single()
+        val polling = worker(restored)
+        queue.add(42L)
+        beforeResponse = { throw IOException("offline") }
+        assertThrows(ApiException::class.java) { polling.pollOnce(current) }
+        assertEquals(listOf(42L), queue)
+        beforeResponse = {}
+        polling.pollOnce(current)
+        polling.pollOnce(current)
+        assertEquals(listOf(null, 42L, 42L, 43L), offsets)
+        assertEquals(3, events)
+        assertEquals(listOf(40L, 41L, 42L), restored.messages(7, 22).map { it.getLong("id") })
+    }
+
+    @Test fun replacementDuringRequestRejectsOldResponseAndKeepsPendingUpdates() {
+        val store = openStore()
+        val old = store.saveBot(me, "7:fixture")
+        val polling = worker(store)
+        queue.add(15L)
+        lateinit var replacement: JSONObject
+        beforeResponse = { replacement = store.saveBot(me, "7:replacement") }
+        polling.pollOnce(old)
+        assertEquals(0, events)
+        assertTrue(store.messages(7, 22).isEmpty())
+        assertNull(store.nextOffset(replacement))
+        beforeResponse = {}
+        polling.pollOnce(replacement)
+        polling.pollOnce(replacement)
+        assertEquals(listOf(null, null, 16L), offsets)
+        assertEquals(1, events)
+    }
+
+    @Test fun failedLocalCommitCannotAcknowledgePendingUpdate() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        val polling = worker(store)
+        queue.add(100L)
+        polling.pollOnce(bot)
+        queue.add(101L)
+        diskFull = true
+        assertThrows(IllegalStateException::class.java) { polling.pollOnce(bot) }
+        assertEquals(1, events)
+        assertEquals(1, store.messages(7, 22).size)
+        diskFull = false
+        polling.pollOnce(bot)
+        polling.pollOnce(bot)
+        assertEquals(listOf(null, 101L, 101L, 102L), offsets)
+        assertEquals(2, events)
+        assertEquals(listOf(100L, 101L), acknowledged)
+    }
+
+    @Test fun handlerFailureDiscardsStagedEdits() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        assertThrows(IllegalStateException::class.java) {
+            store.recordUpdate(bot, 8) {
+                store.saveChats(7, listOf(JSONObject().put("id", 22)))
+                error("handler failed")
+            }
+        }
+        assertTrue(store.chats(7).isEmpty())
+        assertNull(store.nextOffset(bot))
+    }
+}

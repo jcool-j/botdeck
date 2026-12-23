@@ -52,32 +52,11 @@ internal class BotUpdates(
     }
 
     private fun poll(bot: JSONObject, client: TelegramApi) {
-        val botId = bot.getLong("id")
         var failures = 0
         var warned = false
         while (store.isCurrent(bot)) {
             try {
-                val params = JSONObject()
-                    .put("offset", store.offset(botId) + 1)
-                    .put("timeout", 25)
-                    .put("allowed_updates", JSONArray(listOf(
-                        "message", "edited_message", "channel_post", "edited_channel_post",
-                        "callback_query", "inline_query", "my_chat_member", "chat_join_request", "poll_answer")))
-                val updates = client.callArr("getUpdates", params)
-                for (i in 0 until updates.length()) {
-                    val u = updates.getJSONObject(i)
-                    val id = u.getLong("update_id")
-                    if (!store.isCurrent(bot)) return
-                    if (id <= store.offset(botId)) continue
-                    try {
-                        handleUpdate(bot, u)
-                    } catch (e: ApiException) {
-                        // A failed callback acknowledgement must not replay the local event.
-                        store.advanceOffset(bot, id)
-                        throw e
-                    }
-                    store.advanceOffset(bot, id)
-                }
+                pollOnce(bot, client)
                 failures = 0
                 warned = false
             } catch (e: Exception) {
@@ -102,6 +81,32 @@ internal class BotUpdates(
         }
     }
 
+    internal fun pollOnce(bot: JSONObject, client: TelegramApi = api(bot)) {
+        // A high offset confirms and discards older updates before we see the response.
+        // Use the same snapshot for the request and duplicate filtering, including a reset.
+        val offset = store.nextOffset(bot)
+        val params = JSONObject().put("timeout", 25)
+            .put("allowed_updates", JSONArray(listOf(
+                "message", "edited_message", "channel_post", "edited_channel_post",
+                "callback_query", "inline_query", "my_chat_member", "chat_join_request", "poll_answer")))
+        if (offset != null) params.put("offset", offset)
+        val updates = client.callArr("getUpdates", params)
+        var next = offset ?: 0L
+        val batch = (0 until updates.length()).map { updates.getJSONObject(it) }.sortedBy { it.getLong("update_id") }
+        for (update in batch) {
+            if (!store.isCurrent(bot)) return
+            val id = update.getLong("update_id")
+            require(id in 0 until Long.MAX_VALUE)
+            if (id < next) continue
+            // Network work must not hold the store lock. A transient failure leaves the update pending.
+            answerQuery(bot, update)
+            var notify: (() -> Unit)? = null
+            if (!store.recordUpdate(bot, id) { notify = handleUpdate(bot, update) }) return
+            next = id + 1
+            notify?.invoke()
+        }
+    }
+
     fun rememberChat(bot: JSONObject, chat: JSONObject?) = synchronized(store) {
         if (chat == null || chat.optLong("id") == 0L || !store.isCurrent(bot)) return@synchronized
         val botId = bot.optLong("id")
@@ -114,7 +119,7 @@ internal class BotUpdates(
         store.saveChats(botId, chats.sortedByDescending { it.optLong("last_seen") })
     }
 
-    fun saveMessage(bot: JSONObject, msg: JSONObject, outgoing: Boolean = false) = synchronized(store) {
+    fun saveMessage(bot: JSONObject, msg: JSONObject, outgoing: Boolean = false, notify: Boolean = true) = synchronized(store) {
         if (!store.isCurrent(bot)) return@synchronized
         val chat = msg.optJSONObject("chat") ?: return@synchronized
         rememberChat(bot, chat)
@@ -149,7 +154,7 @@ internal class BotUpdates(
             msgs[idx] = rec
         } else msgs.add(rec)
         store.saveMessages(botId, chatId, msgs)
-        changed(botId, chatId, false)
+        if (notify) changed(botId, chatId, false)
     }
 
     private val serviceFields = setOf("new_chat_members", "left_chat_member", "new_chat_title", "new_chat_photo",
@@ -177,64 +182,78 @@ internal class BotUpdates(
         return parts.filter { it.isNotBlank() }.joinToString("\n").ifEmpty { "(הודעה)" }
     }
 
-    private fun handleUpdate(bot: JSONObject, u: JSONObject) {
+    private fun answerQuery(bot: JSONObject, u: JSONObject) {
+        try {
+            u.optJSONObject("callback_query")?.let { query ->
+                api(bot).callBool("answerCallbackQuery", JSONObject().put("callback_query_id", query.getString("id")))
+            }
+            u.optJSONObject("inline_query")?.let { query ->
+                val result = JSONObject().put("type", "article").put("id", "1")
+                    .put("title", "שליחת הטקסט")
+                    .put("input_message_content", JSONObject().put("message_text", query.optString("query").ifEmpty { "שלום!" }))
+                api(bot).callBool("answerInlineQuery", JSONObject()
+                    .put("inline_query_id", query.getString("id")).put("results", JSONArray().put(result))
+                    .put("cache_time", 0).put("is_personal", true))
+            }
+        } catch (e: ApiException) {
+            // Expired queries cannot be answered again. Still keep the local callback event.
+            if (e.code != 400 || e.retryAfter != null) throw e
+        }
+    }
+
+    /** Stage local changes, returning only the UI work to dispatch after commit. */
+    private fun handleUpdate(bot: JSONObject, u: JSONObject): (() -> Unit)? {
+        val botId = bot.getLong("id")
+        fun message(msg: JSONObject): () -> Unit {
+            val chatId = msg.getJSONObject("chat").getLong("id")
+            require(chatId != 0L)
+            saveMessage(bot, msg, notify = false)
+            return { changed(botId, chatId, false) }
+        }
+        for (field in listOf("message", "edited_message", "channel_post", "edited_channel_post")) {
+            if (u.has(field)) return message(u.getJSONObject(field))
+        }
         when {
-            u.has("message") -> saveMessage(bot, u.optJSONObject("message") ?: return)
-            u.has("edited_message") -> saveMessage(bot, u.optJSONObject("edited_message") ?: return)
-            u.has("channel_post") -> saveMessage(bot, u.optJSONObject("channel_post") ?: return)
-            u.has("edited_channel_post") -> saveMessage(bot, u.optJSONObject("edited_channel_post") ?: return)
             u.has("my_chat_member") -> {
-                val cm = (u.optJSONObject("my_chat_member") ?: return)
-                val updatedChat = cm.optJSONObject("chat") ?: return
-                if (updatedChat.optString("type") == "private") {
-                    val status = cm.optJSONObject("new_chat_member")?.optString("status")
-                    updatedChat.put("bot_blocked", status in setOf("left", "kicked"))
+                val cm = u.getJSONObject("my_chat_member")
+                val chat = cm.getJSONObject("chat")
+                val chatId = chat.getLong("id")
+                if (chat.optString("type") == "private") {
+                    val status = cm.getJSONObject("new_chat_member").getString("status")
+                    chat.put("bot_blocked", status in setOf("left", "kicked"))
                 }
-                rememberChat(bot, updatedChat)
-                changed(bot.getLong("id"), updatedChat.getLong("id"), true)
+                rememberChat(bot, chat)
+                return { changed(botId, chatId, true) }
             }
             u.has("callback_query") -> {
-                val cq = (u.optJSONObject("callback_query") ?: return)
-                val msg = cq.optJSONObject("message")
-                if (msg != null) {
-                    val fake = JSONObject().put("chat", msg.optJSONObject("chat"))
-                        .put("date", System.currentTimeMillis() / 1000)
-                        .put("text", "🔘 ${userName(cq.optJSONObject("from"))} לחץ: ${cq.optString("data")}")
-                        .put("message_id", 0)
-                    saveMessage(bot, fake)
-                }
-                // אישור אוטומטי כדי שהכפתור לא יסתובב
-                try { api(bot).callBool("answerCallbackQuery", JSONObject().put("callback_query_id", cq.optString("id"))) }
-                catch (e: ApiException) { if (e.retryAfter != null) throw e }
+                val cq = u.getJSONObject("callback_query")
+                val msg = cq.optJSONObject("message") ?: return null
+                return message(JSONObject().put("chat", msg.getJSONObject("chat"))
+                    .put("date", System.currentTimeMillis() / 1000)
+                    .put("text", "🔘 ${userName(cq.optJSONObject("from"))} לחץ: ${cq.optString("data")}")
+                    .put("message_id", 0))
             }
             u.has("chat_join_request") -> {
-                val r = (u.optJSONObject("chat_join_request") ?: return)
-                val chat = r.optJSONObject("chat") ?: return
-                val requester = r.optJSONObject("from") ?: return
-                if (chat.optLong("id") == 0L || requester.optLong("id") <= 0) return
+                val r = u.getJSONObject("chat_join_request")
+                val chat = r.getJSONObject("chat")
+                val requester = r.getJSONObject("from")
+                val chatId = chat.getLong("id")
+                require(chatId != 0L && requester.getLong("id") > 0)
                 rememberChat(bot, chat)
-                val req = JSONObject().put("user_id", requester.optLong("id"))
+                val req = JSONObject().put("user_id", requester.getLong("id"))
                     .put("name", userName(requester)).put("username", requester.optString("username"))
-                    .put("date", r.optLong("date"))
-                store.addJoinRequest(bot, chat.optLong("id"), req)
-                toast("בקשת הצטרפות חדשה לצ'אט ${chatTitle(chat)}")
-                changed(bot.getLong("id"), chat.getLong("id"), false)
-            }
-            u.has("inline_query") -> {
-                val q = (u.optJSONObject("inline_query") ?: return)
-                try {
-                    val results = JSONArray().put(JSONObject()
-                        .put("type", "article").put("id", "1")
-                        .put("title", "שליחת הטקסט")
-                        .put("input_message_content", JSONObject().put("message_text", q.optString("query").ifEmpty { "שלום!" })))
-                    api(bot).callBool("answerInlineQuery", JSONObject()
-                        .put("inline_query_id", q.optString("id")).put("results", results).put("cache_time", 0).put("is_personal", true))
-                } catch (e: ApiException) { if (e.retryAfter != null) throw e }
+                    .put("date", r.getLong("date"))
+                store.addJoinRequest(bot, chatId, req)
+                return {
+                    toast("בקשת הצטרפות חדשה לצ'אט ${chatTitle(chat)}")
+                    changed(botId, chatId, false)
+                }
             }
             u.has("poll_answer") -> {
-                val p = (u.optJSONObject("poll_answer") ?: return)
-                toast("📊 ${userName(p.optJSONObject("user"))} הצביע בסקר")
+                val p = u.getJSONObject("poll_answer")
+                return { toast("📊 ${userName(p.optJSONObject("user"))} הצביע בסקר") }
             }
+            else -> return null
         }
     }
 }

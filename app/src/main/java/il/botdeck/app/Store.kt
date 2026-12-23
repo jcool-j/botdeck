@@ -1,6 +1,8 @@
 package il.botdeck.app
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -13,7 +15,12 @@ internal fun chatSummary(chat: JSONObject): JSONObject = JSONObject().apply {
 }
 
 /** Local bot identities, encrypted credentials, discovered chats, messages and join requests. */
-class Store internal constructor(ctx: Context, private val tokenCipher: BotTokenCipher = GcmBotTokenCipher()) {
+class Store internal constructor(
+    ctx: Context,
+    private val tokenCipher: BotTokenCipher = GcmBotTokenCipher(),
+    private val clock: () -> PollTime = { PollTime(System.currentTimeMillis(), SystemClock.elapsedRealtime()) },
+    private val persistUpdate: (SharedPreferences.Editor) -> Boolean = { it.commit() }
+) {
     private val prefs = ctx.getSharedPreferences("botdeck", Context.MODE_PRIVATE)
 
     init {
@@ -105,7 +112,7 @@ class Store internal constructor(ctx: Context, private val tokenCipher: BotToken
         if (uid <= 0 || old.any { it.optLong("user_id") == uid && it.optLong("date") > request.optLong("date") }) return
         val next = (old.filter { it.optLong("user_id") != uid } + request)
             .sortedByDescending { it.optLong("date") }.take(200)
-        check(prefs.edit().putString(key, JSONArray(next).toString()).commit()) { "לא ניתן לשמור בקשת הצטרפות" }
+        writeList(key, next)
     }
     @Synchronized fun removeJoinRequest(bot: JSONObject, chatId: Long, userId: Long, date: Long) {
         if (!isCurrent(bot)) return
@@ -115,15 +122,62 @@ class Store internal constructor(ctx: Context, private val tokenCipher: BotToken
         check(prefs.edit().putString(key, JSONArray(next).toString()).commit()) { "לא ניתן לעדכן את תור הבקשות" }
     }
 
-    @Synchronized fun offset(botId: Long): Long = prefs.getLong("offset_$botId", -1)
-    @Synchronized fun advanceOffset(bot: JSONObject, value: Long) {
-        val botId = bot.getLong("id")
-        if (isCurrent(bot) && value > offset(botId)) prefs.edit().putLong("offset_$botId", value).apply()
+    // Accessed only under the Store lock. One update and its cursor share one disk commit.
+    private var staged: MutableMap<String, String>? = null
+
+    @Synchronized internal fun nextOffset(bot: JSONObject): Long? {
+        check(isCurrent(bot))
+        val id = bot.getLong("id")
+        if (!prefs.contains("offset_$id")) return null
+        val last = prefs.getLong("offset_$id", -1)
+        val handled = PollTime(prefs.getLong("offset_time_$id", 0), prefs.getLong("offset_elapsed_$id", -1))
+        if (last in 0 until Long.MAX_VALUE && handled.freshAt(clock())) return last + 1
+
+        // A later clock correction must not resurrect an expired or legacy cursor.
+        check(clearCursor(id).commit())
+        return null
+    }
+
+    private fun clearCursor(id: Long) = prefs.edit().remove("offset_$id")
+        .remove("offset_time_$id").remove("offset_elapsed_$id")
+
+    @Synchronized internal fun recordUpdate(bot: JSONObject, updateId: Long, handle: () -> Unit): Boolean {
+        if (!isCurrent(bot)) return false
+        val id = bot.getLong("id")
+        val writes = mutableMapOf<String, String>()
+        check(staged == null)
+        staged = writes
+        try {
+            handle()
+        } finally {
+            staged = null
+        }
+        val now = clock()
+        val edit = prefs.edit().putLong("offset_$id", updateId)
+            .putLong("offset_time_$id", now.wall).putLong("offset_elapsed_$id", now.elapsed)
+        // SharedPreferences publishes in-memory changes even if commit returns false.
+        val undo = clearCursor(id)
+        if (prefs.contains("offset_$id")) {
+            undo.putLong("offset_$id", prefs.getLong("offset_$id", -1))
+                .putLong("offset_time_$id", prefs.getLong("offset_time_$id", 0))
+                .putLong("offset_elapsed_$id", prefs.getLong("offset_elapsed_$id", -1))
+        }
+        writes.forEach { (key, value) ->
+            undo.putString(key, prefs.getString(key, null))
+            edit.putString(key, value)
+        }
+        try {
+            check(persistUpdate(edit)) { "לא ניתן לשמור את העדכון" }
+        } catch (e: Exception) {
+            undo.apply()
+            throw e
+        }
+        return true
     }
 
     @Synchronized fun removeBot(botId: Long) {
-        val editor = prefs.edit().putString("bots", JSONArray(readList("bots").filter { it.optLong("id") != botId }).toString())
-        prefs.all.keys.filter { it == "chats_$botId" || it == "offset_$botId" ||
+        val editor = clearCursor(botId).putString("bots", JSONArray(readList("bots").filter { it.optLong("id") != botId }).toString())
+        prefs.all.keys.filter { it == "chats_$botId" ||
             it.startsWith("msgs_${botId}_") || it.startsWith("joins_${botId}_") }.forEach { editor.remove(it) }
         check(editor.commit()) { "לא ניתן להסיר את הבוט" }
     }
@@ -134,6 +188,20 @@ class Store internal constructor(ctx: Context, private val tokenCipher: BotToken
         return MutableList(arr.length()) { arr.optJSONObject(it) ?: JSONObject() }
     }
     private fun writeList(key: String, list: List<JSONObject>) {
-        prefs.edit().putString(key, JSONArray(list).toString()).apply()
+        val value = JSONArray(list).toString()
+        val pending = staged
+        if (pending != null) pending[key] = value else prefs.edit().putString(key, value).apply()
+    }
+}
+
+// Telegram may restart update IDs at a random number after a week of inactivity.
+// Use a shorter horizon and reject wall-clock jumps relative to elapsed realtime.
+internal data class PollTime(val wall: Long, val elapsed: Long) {
+    fun freshAt(now: PollTime): Boolean {
+        if (wall <= 0 || elapsed < 0 || now.wall < wall || now.elapsed < elapsed) return false
+        val age = now.wall - wall
+        val uptime = now.elapsed - elapsed
+        val day = 24L * 60 * 60 * 1000
+        return age < day && uptime < day && kotlin.math.abs(age - uptime) <= 60_000L
     }
 }
