@@ -13,7 +13,8 @@ internal open class BotDeckApp : Application() {
     internal val updates by lazy {
         BotUpdates(store, ::client,
             { botId, chatId, role -> ui.post { listener?.onChanged(botId, chatId, role) } },
-            { message -> ui.post { listener?.onNotice(message) } })
+            { message -> ui.post { listener?.onNotice(message) } },
+            { revision, status -> ui.post { listener?.onConnection(revision, status) } })
     }
 
     fun finishSend(owner: Composer, sent: Boolean, text: String, edit: org.json.JSONObject?, reply: org.json.JSONObject?) {
@@ -37,6 +38,7 @@ internal open class BotDeckApp : Application() {
     }
 
     internal interface Listener {
+        fun onConnection(revision: String, status: PollStatus)
         fun onSent(owner: Composer)
         fun onChanged(botId: Long, chatId: Long, roleChanged: Boolean)
         fun onNotice(message: String)

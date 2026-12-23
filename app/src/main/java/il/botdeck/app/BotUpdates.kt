@@ -23,9 +23,19 @@ internal class BotUpdates(
     private val store: Store,
     private val client: (String) -> TelegramApi,
     private val changed: (Long, Long, Boolean) -> Unit,
-    private val toast: (String) -> Unit
+    private val toast: (String) -> Unit,
+    private val statusChanged: (String, PollStatus) -> Unit = { _, _ -> }
 ) {
     private val polling = mutableSetOf<Pair<Long, String>>()
+
+    private val states = java.util.concurrent.ConcurrentHashMap<String, PollStatus>()
+
+    fun status(revision: String) = states[revision] ?: PollStatus(Connection.CONNECTING)
+
+    private fun report(bot: JSONObject, status: PollStatus) {
+        val key = bot.getString("credential_revision")
+        if (store.isCurrent(bot) && states.put(key, status) != status) statusChanged(key, status)
+    }
 
     fun api(bot: JSONObject): TelegramApi {
         val token = bot.optString("token")
@@ -46,6 +56,7 @@ internal class BotUpdates(
             } catch (_: ApiException) {
                 // The bot may have been removed before this thread started.
             } finally {
+                states.remove(revision)
                 synchronized(polling) { polling.remove(pollKey) }
             }
         }
@@ -53,25 +64,16 @@ internal class BotUpdates(
 
     private fun poll(bot: JSONObject, client: TelegramApi) {
         var failures = 0
-        var warned = false
         while (store.isCurrent(bot)) {
             try {
                 pollOnce(bot, client)
                 failures = 0
-                warned = false
+                report(bot, PollStatus(Connection.ONLINE))
             } catch (e: Exception) {
                 if (!store.isCurrent(bot)) return
-                val error = e as? ApiException
-                if (!warned && error?.code in listOf(401, 404, 409)) {
-                    val reason = when {
-                        error?.message.orEmpty().contains("webhook", true) -> "יש Webhook פעיל. אפשר להסיר אותו בניהול הבוט."
-                        error?.code == 409 -> "תהליך אחר מושך עדכונים מהבוט."
-                        else -> "הטוקן נדחה. יש לחבר את הבוט מחדש."
-                    }
-                    toast("@${bot.optString("username")} · $reason")
-                    warned = true
-                }
-                val seconds = retrySeconds(failures++, error?.retryAfter)
+                val status = pollFailure(e, failures++)
+                report(bot, status)
+                val seconds = status.retrySeconds
                 // Stop retaining a removed credential during long rate limits.
                 repeat(seconds) {
                     if (!store.isCurrent(bot)) return

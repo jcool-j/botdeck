@@ -251,6 +251,25 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (hasWindowFocus()) toast(message)
     }
 
+    private val connectionLabels = mutableMapOf<String, TextView>()
+
+    override fun onConnection(revision: String, status: PollStatus) {
+        connectionLabels[revision]?.text = status.label
+        val bot = currentBot ?: return
+        val chat = currentChat ?: return
+        if (status.state == Connection.ONLINE && bot.optString("credential_revision") == revision &&
+            accessByChat[accessKey(bot, chat)]?.kind == ChatKind.UNKNOWN) loadComposerAccess(bot, chat)
+    }
+
+    private fun connectionLabel(bot: JSONObject): TextView {
+        val revision = bot.optString("credential_revision")
+        return tv(updates.status(revision).label, 14f, MUTED).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPaddingRelative(dp(16), dp(4), dp(16), dp(8))
+            connectionLabels[revision] = this
+        }
+    }
+
     private val refresh = Runnable {
         val bot = currentBot ?: return@Runnable
         val chat = currentChat
@@ -313,6 +332,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun screen(title: String, back: (() -> Unit)? = null, actions: List<Pair<String, () -> Unit>> = emptyList(),
                        isChat: Boolean = false, subtitle: String? = null, avatarId: Long? = null,
                        onIdentity: (() -> Unit)? = null): LinearLayout {
+        connectionLabels.clear()
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(if (isChat) CHAT_BG else BG)
             layoutDirection = View.LAYOUT_DIRECTION_RTL; textDirection = View.TEXT_DIRECTION_FIRST_STRONG
@@ -457,6 +477,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val sub = if (locked) "הטוקן לא זמין · חבר מחדש" else "@${bot.optString("username")}  ·  ${chats.size} צ'אטים"
             content.addView(listRow(title, sub, bot.optLong("id"),
                 action = { if (locked) addBotDialog() else showChats(bot) }, more = { botActions(bot) }))
+            if (!locked) content.addView(connectionLabel(bot))
         }
         content.addView(tv("טיפ: כדי שצ'אט יופיע, שלח הודעה לבוט או הוסף אותו לקבוצה. אפשר גם להוסיף צ'אט ידנית לפי מזהה או @username.", 13f, MUTED)
             .apply { setPadding(dp(20), dp(12), dp(20), dp(4)) })
@@ -490,6 +511,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val content = screen(bot.optString("name"), back = { showBots() },
             actions = listOf("＋ הוסף צ'אט" to { addChatDialog(bot) }, "ניהול הבוט" to { botActions(bot) }),
             subtitle = "@${bot.optString("username")}", avatarId = bot.optLong("id"))
+        content.addView(connectionLabel(bot))
         val chats = store.chats(bot.optLong("id"))
         if (chats.isEmpty()) content.addView(card().apply {
             addView(tv("אין צ'אטים עדיין", 18f, INK, true))

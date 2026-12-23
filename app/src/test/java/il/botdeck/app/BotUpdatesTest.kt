@@ -5,6 +5,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BotUpdatesTest {
+    @Test fun statusDoesNotEchoSensitiveErrorsAndRespectsTelegramDelay() {
+        val secret = "7:fixture"
+        val limit = pollFailure(ApiException(secret, 429, 85), 2)
+        assertEquals(Connection.RATE_LIMIT, limit.state)
+        assertEquals(85, limit.retrySeconds)
+        assertFalse(limit.label.contains(secret))
+        assertEquals(Connection.WEBHOOK, pollFailure(ApiException("webhook $secret", 409), 0).state)
+        assertEquals(Connection.CONFLICT, pollFailure(ApiException(secret, 409), 0).state)
+        assertEquals(Connection.TOKEN, pollFailure(ApiException(secret, 401), 0).state)
+        assertEquals(Connection.NETWORK, pollFailure(ApiException(secret), 0).state)
+    }
+
     @Test fun throttlesFailuresWithoutShorteningServerDelay() {
         assertEquals(listOf(2, 4, 8, 16, 32, 60, 60), (0..6).map { retrySeconds(it, null) })
         assertEquals(120, retrySeconds(0, 120))
