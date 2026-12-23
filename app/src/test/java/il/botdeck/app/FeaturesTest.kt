@@ -474,7 +474,7 @@ class FeaturesTest {
             assertEquals(0, app.adminLoads.get())
             typeQuery("@דנה")
             await { hasOption("דָנָה") && !hasOption("יובל") }
-            click("דָנָה")
+            views().single { it.contentDescription == "תיוג דָנָה · מזהה ‎46" }.performClick()
             val field = views().filterIsInstance<EditText>().single()
             field.text.insert(0, "🎈 ")
             assertEquals("🎈 דָנָה ", field.text.toString())
@@ -525,7 +525,7 @@ class FeaturesTest {
         choose("עריכה")
         typeQuery("@דנה")
         await { hasOption("דָנָה") }
-        click("דָנָה")
+        views().single { it.contentDescription == "תיוג דָנָה · מזהה ‎46" }.performClick()
         views().filterIsInstance<EditText>().single().text.delete(0, 1)
         app.releaseSend.countDown()
         views().first { it.contentDescription == "שמור עריכה" }.performClick()
