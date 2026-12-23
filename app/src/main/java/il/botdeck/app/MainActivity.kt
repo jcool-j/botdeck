@@ -717,7 +717,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     // ---------- chats screen ----------
     private fun showChats(bot: JSONObject) {
-        if (currentBot?.optString("credential_revision") != bot.optString("credential_revision")) {
+        // During recreation currentBot is not attached yet. onCreate already checked the revision.
+        if (currentBot != null && currentBot?.optString("credential_revision") != bot.optString("credential_revision")) {
             listPosition = null
         } else captureList()
         activeComposer = null
