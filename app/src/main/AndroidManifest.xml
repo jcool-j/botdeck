@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
-    <application android:name=".BotDeckApp" android:usesCleartextTraffic="false" android:label="BotDeck" android:theme="@style/Theme.BotDeck" android:supportsRtl="true" android:allowBackup="false">
+    <application android:name=".BotDeckApp" android:usesCleartextTraffic="false" android:label="BotDeck" android:icon="@mipmap/ic_launcher" android:theme="@style/Theme.BotDeck" android:supportsRtl="true" android:allowBackup="false">
         <provider android:name=".IncomingProvider"
             android:authorities="${applicationId}.incoming" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/incoming_paths" />

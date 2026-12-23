@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Refined BotDeck robot and sliders. The launcher masks the full-bleed blue tile. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt">
+    <background>
+        <vector android:width="108dp" android:height="108dp" android:viewportWidth="1024" android:viewportHeight="1024">
+            <path android:pathData="M0,0H1024V1024H0Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient android:type="linear" android:startX="143.36" android:startY="0" android:endX="901.12" android:endY="1024">
+                        <item android:offset="0" android:color="#4FC8FB" />
+                        <item android:offset="0.46" android:color="#249AE8" />
+                        <item android:offset="1" android:color="#2058BD" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </vector>
+    </background>
+    <foreground>
+        <vector android:width="108dp" android:height="108dp" android:viewportWidth="1024" android:viewportHeight="1024">
+            <!-- The inset keeps the antenna, case and sliders inside launcher masks. -->
+            <group android:pivotX="512" android:pivotY="512" android:scaleX="0.73" android:scaleY="0.73">
+                <group android:translateY="16">
+                    <path android:pathData="M486 262v-41a26 26 0 0 1 52 0v41h102c113 0 177 69 177 162v180c0 128-77 204-194 204H401c-117 0-194-76-194-204V424c0-93 64-162 177-162z" android:fillColor="#17478E" android:fillAlpha=".2" />
+                </group>
+                <path android:pathData="M486 252v-41a26 26 0 0 1 52 0v41h102c113 0 177 69 177 162v180c0 128-77 204-194 204H401c-117 0-194-76-194-204V414c0-93 64-162 177-162z">
+                    <aapt:attr name="android:fillColor">
+                        <gradient android:type="linear" android:startX="207" android:startY="185" android:endX="268" android:endY="808">
+                            <item android:offset="0" android:color="#fff" />
+                            <item android:offset="0.57" android:color="#F5FCFF" />
+                            <item android:offset="1" android:color="#DAECFF" />
+                        </gradient>
+                    </aapt:attr>
+                </path>
+                <path android:pathData="M477 193a35 35 0 1 1 70 0a35 35 0 1 1 -70 0Z" android:fillColor="#F5FCFF" />
+                <path android:pathData="M363 314h298a99 99 0 0 1 99 99v18a99 99 0 0 1 -99 99h-298a99 99 0 0 1 -99 -99v-18a99 99 0 0 1 99 -99Z">
+                    <aapt:attr name="android:fillColor">
+                        <gradient android:type="linear" android:startX="264" android:startY="314" android:endX="313.6" android:endY="530">
+                            <item android:offset="0" android:color="#123D83" />
+                            <item android:offset="1" android:color="#1465B6" />
+                        </gradient>
+                    </aapt:attr>
+                </path>
+                <path android:pathData="M363 322h298a91 91 0 0 1 91 91v18a91 91 0 0 1 -91 91h-298a91 91 0 0 1 -91 -91v-18a91 91 0 0 1 91 -91Z" android:strokeColor="#6ABAFB" android:strokeWidth="3" android:strokeAlpha=".3" />
+                <path android:pathData="M398.5 387h0a27.5 27.5 0 0 1 27.5 27.5v11a27.5 27.5 0 0 1 -27.5 27.5h0a27.5 27.5 0 0 1 -27.5 -27.5v-11a27.5 27.5 0 0 1 27.5 -27.5Z" android:fillColor="#D8F7FF" />
+                <path android:pathData="M625.5 387h0a27.5 27.5 0 0 1 27.5 27.5v11a27.5 27.5 0 0 1 -27.5 27.5h0a27.5 27.5 0 0 1 -27.5 -27.5v-11a27.5 27.5 0 0 1 27.5 -27.5Z" android:fillColor="#D8F7FF" />
+                <path android:pathData="M486 447q26 27 52 0" android:strokeColor="#75D9FC" android:strokeWidth="10" android:strokeLineCap="round" />
+                <path android:pathData="M380 574h264a71 71 0 0 1 71 71v11a71 71 0 0 1 -71 71h-264a71 71 0 0 1 -71 -71v-11a71 71 0 0 1 71 -71Z" android:fillColor="#BDDFFA" />
+                <path android:pathData="M381 579h262a65 65 0 0 1 65 65v7a65 65 0 0 1 -65 65h-262a65 65 0 0 1 -65 -65v-7a65 65 0 0 1 65 -65Z" android:fillColor="#EAF7FF" />
+                <path android:pathData="M420 613v70m184-70v70" android:strokeColor="#448FCF" android:strokeWidth="16" android:strokeLineCap="round" />
+                <path android:pathData="M391 631a29 29 0 1 1 58 0a29 29 0 1 1 -58 0Z" android:fillColor="#217FCD" />
+                <path android:pathData="M575 666a29 29 0 1 1 58 0a29 29 0 1 1 -58 0Z" android:fillColor="#217FCD" />
+                <path android:pathData="M398 628a22 22 0 1 1 44 0a22 22 0 1 1 -44 0Z" android:fillColor="#299CE0" />
+                <path android:pathData="M582 663a22 22 0 1 1 44 0a22 22 0 1 1 -44 0Z" android:fillColor="#299CE0" />
+                <path android:pathData="M411 627h18m166 35h18" android:strokeColor="#D7F5FF" android:strokeWidth="4" android:strokeLineCap="round" />
+            </group>
+        </vector>
+    </foreground>
+</adaptive-icon>
