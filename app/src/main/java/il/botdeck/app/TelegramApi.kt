@@ -17,6 +17,7 @@ class TelegramApi(private val token: String) {
     fun call(method: String, params: JSONObject = JSONObject()): Any? {
         val conn = (URL("$base/$method").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
+            instanceFollowRedirects = false
             connectTimeout = 15000
             readTimeout = if (method == "getUpdates") 40000 else 30000
             doOutput = true
@@ -38,14 +39,14 @@ class TelegramApi(private val token: String) {
                data: ByteArray, extra: JSONObject = JSONObject()): JSONObject {
         val boundary = "----BotDeck" + UUID.randomUUID().toString().replace("-", "")
         val conn = (URL("$base/$method").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"; connectTimeout = 15000; readTimeout = 120000; doOutput = true
+            requestMethod = "POST"; instanceFollowRedirects = false; connectTimeout = 15000; readTimeout = 120000; doOutput = true
             setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
         }
         val out = ByteArrayOutputStream()
         fun part(name: String, value: String) {
             out.write("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n".toByteArray())
         }
-        extra.keys().forEach { k -> part(k, extra.opt(k).toString()) }
+        extra.keys().forEach { k -> part(k, extra.opt(k)?.toString() ?: "") }
         out.write("--$boundary\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"$fileName\"\r\nContent-Type: $mime\r\n\r\n".toByteArray())
         out.write(data); out.write("\r\n--$boundary--\r\n".toByteArray())
         conn.outputStream.use { it.write(out.toByteArray()) }
