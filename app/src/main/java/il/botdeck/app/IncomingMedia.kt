@@ -35,7 +35,7 @@ internal fun incomingMedia(message: JSONObject): JSONObject? {
 }
 
 internal fun checkDownloadSize(size: Long) {
-    if (size > MAX_DOWNLOAD) throw ApiException("הקובץ גדול מ־20 MB")
+    if (size > MAX_DOWNLOAD) throw ApiException("הקובץ גדול מ־20 מגה־בייט")
 }
 
 internal fun copyDownload(input: InputStream, output: OutputStream, expected: Long) {

@@ -5,6 +5,44 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ComposerTest {
+    @Test fun quoteUsesExactUtf16OffsetAndClipsOnlyPermittedEntities() {
+        val original = JSONObject().put("id", 31).put("raw_text", "🎈אבג דהו")
+        original.replySource(JSONObject("""{"entities":[{"type":"bold","offset":2,"length":3},
+            {"type":"text_link","url":"https://example.org","offset":3,"length":1}]}"""))
+        val draft = Composer("test", -10, 42)
+        draft.reply = original.withQuote(3, 6)
+        val snapshot = draft.parameters()
+        draft.reply = null
+        val reply = snapshot.getJSONObject("reply_parameters")
+        assertEquals(31, reply.getInt("message_id"))
+        assertEquals(42, snapshot.getInt("message_thread_id"))
+        assertEquals(3, reply.getInt("quote_position"))
+        assertEquals("בג ", reply.getString("quote"))
+        val formats = reply.getJSONArray("quote_entities")
+        assertEquals(1, formats.length())
+        assertEquals(0, formats.getJSONObject(0).getInt("offset"))
+        assertEquals(2, formats.getJSONObject(0).getInt("length"))
+        assertFalse(original.has("selection"))
+        assertFalse(draft.parameters().has("reply_parameters"))
+        assertThrows(ApiException::class.java) { original.withQuote(1, 3) }
+    }
+
+    @Test fun captionsOldRecordsAndOversizeQuotes() {
+        val record = JSONObject().put("id", 1).put("text", "תמונה")
+        assertEquals("", record.quotableText())
+        record.replySource(JSONObject().put("caption", "ב".repeat(1025)))
+        assertThrows(ApiException::class.java) { record.withQuote(0, 1025) }
+        assertEquals(1024, record.withQuote(0, 1024).getJSONObject("selection").getString("quote").length)
+        assertEquals("שלום", inlineRows("לחיצה|נתונים:שלום").getJSONArray(0).getJSONObject(0).getString("callback_data"))
+    }
+
+    @Test fun apiErrorsHaveHebrewLabelsWithoutRawServerMessages() {
+        for (code in listOf(400, 401, 403, 404, 409, 429, 500)) {
+            val label = ApiException("Bad request token", code).displayMessage()
+            assertFalse(label.any { it in 'a'..'z' || it in 'A'..'Z' })
+        }
+    }
+
     @Test fun onlyForumMessagesSelectThreadsAndRegularSendsStayUnchanged() {
         val message = JSONObject("""{"chat":{"type":"supergroup"},"message_thread_id":27}""")
         assertEquals(0L, forumThread(message))

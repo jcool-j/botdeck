@@ -5,6 +5,9 @@ import android.content.Intent
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.view.MotionEvent
+import android.widget.ScrollView
+import org.robolectric.shadows.ShadowToast
 import android.widget.EditText
 import android.widget.TextView
 import org.json.JSONObject
@@ -77,6 +80,215 @@ class FeaturesTest {
         assertEquals(0, app.store.historyDays(7))
         choose("אישור וניקוי")
         await { app.store.historyDays(7) == 7 }
+    })
+
+    private fun conversation(bot: JSONObject) {
+        for (i in 1..25) {
+            val message = JSONObject("""{"message_id":$i,"text":"הודעה $i לדוגמה","date":1733400000,
+                "from":{"id":6,"first_name":"דנה"},"chat":{"id":22,"type":"private","first_name":"שיחה"}}""")
+            if (i == 24) message.put("reply_to_message", JSONObject().put("message_id", 800))
+            if (i == 25) message.put("reply_to_message", JSONObject().put("message_id", 1))
+                .put("quote", JSONObject().put("text", "לדוגמה"))
+            app.updates.saveMessage(bot, message, outgoing = i % 3 == 0)
+        }
+    }
+
+    private fun openConversation() {
+        click("Fixture")
+        click("שיחה")
+        await { views().filterIsInstance<EditText>().single().isEnabled }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+    }
+
+    private fun drag(view: View, dx: Int, dy: Int, end: Int = MotionEvent.ACTION_UP) {
+        val d = view.resources.displayMetrics.density
+        fun dispatch(at: Long, type: Int, x: Int, y: Int) {
+            val event = MotionEvent.obtain(0L, at, type, (20 + x) * d, (12 + y) * d, 0)
+            view.dispatchTouchEvent(event)
+            event.recycle()
+        }
+        dispatch(0, MotionEvent.ACTION_DOWN, 0, 0)
+        dispatch(60, MotionEvent.ACTION_MOVE, dx, dy)
+        dispatch(90, end, dx, dy)
+    }
+
+    @Test @Config(qualifiers = "en-rUS-w360dp-h740dp-night")
+    fun hebrewRtlSwipeThresholdCancelAndReplyOnEnglishDevice() = runScreen(::conversation, {
+        openConversation()
+        val cell = label("הודעה 2 לדוגמה").parent as ReplyCell
+        assertEquals(View.LAYOUT_DIRECTION_RTL, cell.layoutDirection)
+        assertTrue(cell.background is TelegramBubble)
+        drag(cell, 45, 0)
+        drag(cell, 75, 59)
+        drag(cell, -64, 1)
+        drag(cell, 65, 1, MotionEvent.ACTION_CANCEL)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(250))
+        assertFalse(views().any { it.contentDescription == "בטל תשובה או עריכה" })
+        drag(cell, 66, 1)
+        await { views().any { it.contentDescription == "בטל תשובה או עריכה" } }
+        assertTrue(label("תגובה: הודעה 2").isShown)
+        views().first { it.contentDescription == "בטל תשובה או עריכה" }.performClick()
+        assertFalse(views().any { it.contentDescription == "בטל תשובה או עריכה" })
+        assertEquals(0, app.sends.get())
+    })
+
+    @Test fun quotePreviewJumpsToOriginalAndMissingSourceStaysLocal() = runScreen(::conversation, {
+        openConversation()
+        val source = label("הודעה 1 לדוגמה").parent as ReplyCell
+        val count = app.accesses.get()
+        val links = views().filter { it.contentDescription?.startsWith("מעבר להודעת המקור") == true }.toList()
+        assertEquals(2, links.size)
+        links.first().performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(ShadowToast.getTextOfLatestToast().toString().contains("אינה שמורה"))
+        links.last().performClick()
+        assertNotNull(source.foreground)
+        val scroll = views().filterIsInstance<ScrollView>().single()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1800))
+        assertNull(source.foreground)
+        assertEquals(count, app.accesses.get())
+        scroll.scrollTo(0, 0)
+        assertTrue(views().first { it.contentDescription == "חזרה לתחתית השיחה" }.isShown)
+    })
+
+    @Test fun longPressQuoteSelectionSendsOnlyTheChosenWords() = runScreen(::conversation, {
+        openConversation()
+        (label("הודעה 2 לדוגמה").parent as View).performLongClick()
+        await { dialog()?.isShowing == true }
+        choose("בחירת ציטוט")
+        val form = dialog()
+        val input = form.window!!.decorView.tree().filterIsInstance<EditText>().single()
+        input.setSelection(8, 14)
+        form.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { views().filterIsInstance<EditText>().single().isEnabled }
+        assertTrue(label("תגובה: לדוגמה").isShown)
+        views().filterIsInstance<EditText>().single().setText("תשובה")
+        app.releaseSend.countDown()
+        views().first { it.contentDescription == "שלח" }.performClick()
+        await { app.sentBodies.isNotEmpty() }
+        val params = app.sentBodies.single().getJSONObject("reply_parameters")
+        assertEquals(2, params.getInt("message_id"))
+        assertEquals(8, params.getInt("quote_position"))
+        assertEquals("לדוגמה", params.getString("quote"))
+    })
+
+    private fun assertQuoteMenu(chatProtected: Boolean, messageProtected: Boolean) = runScreen({ bot ->
+        app.protectChat = chatProtected
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":2,"text":"הודעה לדוגמה",
+            "chat":{"id":22,"type":"private","first_name":"שיחה"}}""")
+            .put("has_protected_content", messageProtected))
+    }, {
+        openConversation()
+        (label("הודעה לדוגמה").parent as ReplyCell).performLongClick()
+        await { dialog()?.isShowing == true }
+        val list = dialog().listView
+        val actions = (0 until list.count).map { list.getItemAtPosition(it).toString() }
+        assertTrue("תגובה" in actions)
+        assertEquals(!chatProtected && !messageProtected, "בחירת ציטוט" in actions)
+        dialog().dismiss()
+    })
+
+    @Test fun protectedChatAllowsReplyButNotQuoteSelection() = assertQuoteMenu(true, false)
+    @Test fun protectedMessageAllowsReplyButNotQuoteSelection() = assertQuoteMenu(false, true)
+    @Test fun unprotectedMessageOffersReplyAndQuoteSelection() = assertQuoteMenu(false, false)
+
+    @Test @Config(qualifiers = "en-rUS-w360dp-h580dp")
+    fun replyingAtBottomAfterOpeningSearchHitStaysAtBottom() = runScreen(::conversation, {
+        searchFor("הודעה 2 לדוגמה")
+        choose("שיחה")
+        click("רענן")
+        await { views().filterIsInstance<EditText>().single().isEnabled }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        fun chatScroll() = views().filterIsInstance<ScrollView>().single()
+        fun bottomY(scroll: ScrollView) = scroll.getChildAt(0).height - scroll.height
+        val initial = chatScroll()
+        assertTrue(bottomY(initial) - initial.scrollY > 300)
+        initial.scrollTo(0, bottomY(initial))
+        (label("הודעה 25 לדוגמה").parent as ReplyCell).performLongClick()
+        await { dialog()?.isShowing == true }
+        choose("תגובה")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        assertTrue(label("תגובה: הודעה 25").isShown)
+        val after = chatScroll()
+        assertTrue(bottomY(after) > 300)
+        assertEquals(bottomY(after), after.scrollY)
+        assertTrue((label("הודעה 2 לדוגמה").parent as ReplyCell).isActivated)
+    })
+
+    @Test @Config(qualifiers = "en-rUS-w320dp-h580dp")
+    fun settingsAndAttachmentActionsStayHebrew() = runScreen(::conversation, {
+        fun assertHebrew() {
+            val list = dialog().listView
+            for (i in 0 until list.count) {
+                val item = list.getItemAtPosition(i).toString()
+                assertTrue(item, item.any { it in 'א'..'ת' })
+                assertFalse(item, item.any { it in 'A'..'Z' || it in 'a'..'z' })
+            }
+        }
+        views().first { it.contentDescription == "אפשרויות עבור Fixture" }.performClick()
+        assertHebrew()
+        dialog().dismiss()
+        openConversation()
+        views().first { it.contentDescription == "צרף או בחר אפשרות שליחה" }.performClick()
+        await { dialog()?.isShowing == true }
+        assertHebrew()
+        choose("עיצוב טקסט")
+        assertHebrew()
+        choose("סימנים")
+        views().first { it.contentDescription == "צרף או בחר אפשרות שליחה" }.performClick()
+        await { dialog()?.isShowing == true }
+        choose("פעולת צ'אט")
+        assertHebrew()
+    })
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "en-rUS-w390dp-h790dp-mdpi")
+    fun renderSyntheticConversation() = renderExample(false)
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "en-rUS-w390dp-h790dp-night-mdpi")
+    fun renderSyntheticConversationDark() = renderExample(true)
+
+    private fun renderExample(night: Boolean) = runScreen({ bot ->
+        for ((i, text) in listOf("בוקר טוב, מתי נפגשים?", "בשעה עשר ליד הכניסה הראשית",
+            "אפשר לשלוח גם את התוכנית להיום?", "כן, כבר שולחים", "מצאתי את התוכנית!", "מצוין, נתראה בקרוב").withIndex()) {
+            val message = JSONObject("""{"message_id":${i+1},"date":1733400000,"from":{"id":6,"first_name":"דנה"},
+                "chat":{"id":22,"type":"private","first_name":"דנה לוי"}}""").put("text", text)
+            if (i == 2) message.put("reply_to_message", JSONObject().put("message_id", 2))
+            message.put("date", 1733400000 + i * 60)
+            if (i == 4) message.put("document", JSONObject("""{"file_id":"fixture","file_name":"תוכנית.pdf","mime_type":"application/pdf"}"""))
+            app.updates.saveMessage(bot, message, outgoing = i % 2 == 1)
+        }
+        val rows = listOf("יובל כהן" to "תודה על העזרה!", "קהילת השכונה" to "ההרשמה נפתחה",
+            "מיכל" to "אשמח לקבל פרטים נוספים", "צוות ההפקה" to "הפגישה נקבעה ליום רביעי",
+            "עומר" to "מעולה, תודה", "עדכונים" to "לוח הפעילויות החדש כבר כאן")
+        for ((i, row) in rows.withIndex()) {
+            val chat = JSONObject().put("id", 30 + i).put("first_name", row.first).put("type", "private")
+            app.updates.saveMessage(bot, JSONObject().put("message_id", i + 1).put("chat", chat)
+                .put("date", 1733399700 - i * 1080).put("text", row.second))
+        }
+    }, {
+        fun capture(name: String) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(400))
+            val view = activity.findViewById<View>(android.R.id.content)
+            val bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+            view.draw(android.graphics.Canvas(bitmap))
+            assertTrue(bitmap.width > 250)
+            val bar = bitmap.getPixel(bitmap.width / 2, 2)
+            assertEquals(night, android.graphics.Color.red(bar) < 128)
+            val output = java.io.File("build/reports/botdeck").apply { mkdirs() }
+            java.io.File(output, "$name.jpg").outputStream().use {
+                assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, it))
+            }
+        }
+        click("Fixture")
+        if (!night) capture("list")
+        click("דנה לוי")
+        await { views().filterIsInstance<EditText>().single().isEnabled }
+        capture(if (night) "night" else "chat")
+        assertEquals(0, app.downloads.get())
     })
 
     private fun searchFor(query: String) {
@@ -153,6 +365,35 @@ class FeaturesTest {
             assertTrue((label("הודעה שמורה").parent as View).isActivated)
         })
     }
+
+    @Test fun replyDoesNotCrossTopicOrChatAndStaleQuoteCannotResolve() = runScreen({ bot ->
+        val chat = JSONObject("""{"id":-100,"type":"supergroup","title":"פורום","is_forum":true}""")
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":13,"text":"המקור","message_thread_id":10,"is_topic_message":true}""")
+            .put("chat", chat))
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":22,"text":"תגובה לדוגמה","message_thread_id":20,
+            "is_topic_message":true,"reply_to_message":{"message_id":13}}""").put("chat", chat))
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":13,"text":"אחר","chat":{"id":22,"type":"private","first_name":"שיחה"}}"""))
+    }, {
+        click("Fixture")
+        click("פורום")
+        await { views().filterIsInstance<EditText>().single().isEnabled }
+        views().first { it.contentDescription?.startsWith("מעבר להודעת המקור") == true }.performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(ShadowToast.getTextOfLatestToast().toString().contains("אינה שמורה"))
+        val original = label("תגובה לדוגמה").parent as ReplyCell
+        drag(original, 70, 0)
+        await { views().any { it.contentDescription == "בטל תשובה או עריכה" } }
+        click("בחירת נושא")
+        choose("נושא ‎#10")
+        choose("מעבר נושא")
+        assertTrue(label("המקור").isShown)
+        assertFalse(views().any { it.contentDescription == "בטל תשובה או עריכה" })
+        views().first { it.contentDescription == "חזרה" }.performClick()
+        click("שיחה")
+        assertTrue(label("אחר").isShown)
+        assertFalse(views().any { it.contentDescription == "בטל תשובה או עריכה" })
+        assertEquals(0, app.sends.get())
+    })
 
     @Test fun selectedTopicFiltersMessagesAndRoutesTheSend() = runScreen({ bot ->
         for ((id, name) in listOf(10 to "צוות", 20 to "פניות")) {

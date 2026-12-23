@@ -152,6 +152,7 @@ internal class BotUpdates(
             .put("text", describeMessage(msg))
             .put("raw_text", msg.optString("text"))
             .put("reply_to", msg.optJSONObject("reply_to_message")?.optLong("message_id") ?: 0)
+        rec.replySource(msg)
         if (threadId > 0) {
             rec.put("thread", threadId)
             val name = msg.optJSONObject("forum_topic_created")?.optString("name")
@@ -181,7 +182,7 @@ internal class BotUpdates(
             "photo" to "🖼 תמונה", "document" to "📎 קובץ: ${m.optJSONObject("document")?.optString("file_name")}",
             "video" to "🎬 וידאו", "voice" to "🎤 הודעה קולית", "audio" to "🎵 אודיו",
             "sticker" to "🏷 מדבקה ${m.optJSONObject("sticker")?.optString("emoji")}",
-            "animation" to "🎞 GIF", "video_note" to "⭕ וידאו עגול",
+            "animation" to "🎞 הנפשה", "video_note" to "⭕ וידאו עגול",
             "location" to "📍 מיקום", "contact" to "👤 איש קשר: ${m.optJSONObject("contact")?.optString("first_name")}",
             "poll" to "📊 סקר: ${m.optJSONObject("poll")?.optString("question")}",
             "dice" to "🎲 ${m.optJSONObject("dice")?.optString("emoji")} יצא ${m.optJSONObject("dice")?.optInt("value")}",
