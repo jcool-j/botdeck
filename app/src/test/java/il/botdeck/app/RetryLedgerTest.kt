@@ -106,6 +106,25 @@ class RetryLedgerTest {
         }
     }
 
+    @Test fun aDifferentSuccessfulUploadLeavesTheUnresolvedTypeWarning() {
+        val marker = SubmittedMessage.forUpload(UploadType.DOCUMENT)
+        reopen().use { db ->
+            val first = db.begin(scope, marker, false)
+            assertTrue(first.created)
+            assertFalse(db.dismiss(scope, marker))
+            db.complete(first, MessageResult(false, uncertain = true))
+        }
+        reopen().use { db ->
+            val different = db.begin(scope, marker, true)
+            assertFalse(different.created)
+            db.complete(different, MessageResult(true))
+            assertTrue(db.uploadWarning(scope, UploadType.DOCUMENT))
+            assertTrue(db.dismiss(scope, marker))
+            db.complete(db.begin(scope, marker, false), MessageResult(true))
+            assertFalse(db.uploadWarning(scope, UploadType.DOCUMENT))
+        }
+    }
+
     @Test fun fullLedgerDoesNotEvictOrChargeAnExistingUploadTwice() {
         val marker = SubmittedMessage.forUpload(UploadType.PHOTO)
         reopen().use { db ->
@@ -136,7 +155,7 @@ class RetryLedgerTest {
         val marker = SubmittedMessage.forUpload(UploadType.PHOTO)
         val chat = JSONObject().put("id", target.chat).put("type", "supergroup")
         app.store.saveChats(7, listOf(chat))
-        assertTrue(app.store.claimSend(7, target, marker, false))
+        assertTrue(app.store.claimSend(7, target, marker, false).created)
         app.store.hideChat(bot, target.chat)
         assertTrue(runCatching { app.store.claimSend(7, target, marker, true) }.isFailure)
         app.store.saveChats(7, listOf(chat))
@@ -145,7 +164,7 @@ class RetryLedgerTest {
         assertFalse(app.store.retryLedger.uploadWarning(target, UploadType.PHOTO))
         assertFalse(app.store.retryLedger.uploadWarning(next, UploadType.PHOTO))
         assertTrue(runCatching { app.store.claimSend(7, target, marker, true) }.isFailure)
-        assertTrue(app.store.claimSend(7, next, marker, false))
+        assertTrue(app.store.claimSend(7, next, marker, false).created)
         app.store.removeBot(7)
         assertFalse(app.store.retryLedger.uploadWarning(next, UploadType.PHOTO))
     }
@@ -156,13 +175,13 @@ class RetryLedgerTest {
         val a = register(7)
         val b = register(8)
         val message = request()
-        app.store.claimSend(7, a, message, false)
+        val retiredClaim = app.store.claimSend(7, a, message, false)
         app.store.claimSend(8, b, message, false)
         val next = register(7)
         assertTrue(runCatching { app.store.claimSend(7, a, message, true) }.isFailure)
         app.store.claimSend(7, next, message, false)
         app.store.removeBot(7)
-        app.store.retryLedger.finish(a, message, true, MessageResult(false, uncertain = true))
+        app.store.retryLedger.complete(retiredClaim, MessageResult(false, uncertain = true))
         reopen().use { db ->
             assertFalse(db.snapshot(a.credential).needsConfirmation(a, message))
             assertFalse(db.snapshot(next.credential).needsConfirmation(next, message))
