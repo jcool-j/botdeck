@@ -2186,7 +2186,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
         }
         val note = "תזמון מקומי חד־פעמי. המכשיר צריך להיות דולק ומחובר לרשת. השעה אינה מובטחת. באיחור של יותר מחמש דקות ההודעה לא תישלח."
-        fun edit(old: ScheduledText?, warnings: MessageRetries?) {
+        fun edit(old: ScheduledText?) {
             if (!current()) return
             val field = activeInput
             val original = field?.text?.toString().orEmpty()
@@ -2218,17 +2218,16 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     ?: throw ApiException("יש לבחור תאריך ושעה תקינים וחד־משמעיים")
                 if (due <= System.currentTimeMillis()) throw ApiException("יש לבחור שעה בעתיד")
                 if (!ready()) throw ApiException("השיחה או הטיוטה השתנו")
-                val retry = warnings?.needsConfirmation(scope, SubmittedMessage(text, null, JSONObject())) != false
-                val warning = if (retry) "ייתכן שההודעה כבר נשלחה. תזמון נוסף עלול ליצור כפילות.\n" else ""
                 val summary = form(tv(target), tv("מועד השליחה במכשיר · ‎${clock.display(due)}", 16f, INK, true),
-                    tv(text), tv(warning + note, 14f, INK))
+                    tv(text), tv(note, 14f, INK))
                 var confirmed = false
-                dialog("אישור תזמון", summary, if (retry) "תזמון למרות הסיכון לכפילות" else "אישור תזמון", true) confirm@{
+                dialog("אישור תזמון", summary, "אישור תזמון", true) confirm@{
                     if (confirmed) return@confirm
                     if (!ready()) throw ApiException("השיחה או הטיוטה השתנו")
                     confirmed = true
                     bgTask {
                         try { app.schedules.schedule(botId, scope, text, due, old?.id) }
+                        catch (e: RetryConflict) { throw e }
                         catch (_: Exception) { throw ApiException("לא ניתן לשמור את התזמון. יש לבדוק את מצב ההודעה המתוזמנת") }
                         post {
                             if (ready() && old == null && original == text) field?.setText("")
@@ -2241,13 +2240,13 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         bgTask {
             val item = app.schedules.lookup(botId, scope)
-            val warnings = runCatching { store.retryLedger.snapshot(scope.credential) }.getOrNull()
             post {
                 if (!current()) return@post
-                if (item == null) { edit(null, warnings); return@post }
+                if (item == null) { edit(null); return@post }
                 val title = when (item.state) {
                     ScheduleState.WAITING -> "ממתינה לשליחה"
                     ScheduleState.BLOCKED -> "לא נשלחה · לא ניתן לאמת את המועד, החיבור או ההרשאות"
+                    ScheduleState.DUPLICATE_RISK -> "לא נשלחה · יש לבדוק ניסיון קודם לפני שליחה נוספת"
                     ScheduleState.MISSED -> "המועד עבר · לא נשלחה"
                     ScheduleState.INTERRUPTED -> "התזמון אינו פעיל במערכת · לא נשלחה"
                     ScheduleState.REJECTED -> "טלגרם דחתה את השליחה"
@@ -2259,14 +2258,15 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 val info = form(tv(target), tv("‎${clock.display(item.due)} · $title", 16f, INK, true))
                 if (item.text.isNotBlank()) info.addView(tv(item.text))
                 if (waiting) info.addView(tv(note, 14f, MUTED))
-                val recoverable = item.state in setOf(ScheduleState.MISSED, ScheduleState.BLOCKED, ScheduleState.INTERRUPTED, ScheduleState.REJECTED)
+                val recoverable = item.state in setOf(ScheduleState.MISSED, ScheduleState.BLOCKED, ScheduleState.INTERRUPTED,
+                    ScheduleState.REJECTED, ScheduleState.DUPLICATE_RISK)
                     && item.text.isNotBlank()
                 if (item.state == ScheduleState.UNCERTAIN && item.text.isNotBlank())
                     info.addView(tv("הטקסט נשמר לעיון. לפני שליחה נוספת יש לוודא שההודעה לא הגיעה.", 14f, MUTED))
                 val panel = AlertDialog.Builder(this).setCustomTitle(menuTitle("הודעה מתוזמנת"))
                     .setView(ScrollView(this).apply { addView(info) }).setNegativeButton("סגור", null).create()
                 panel.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-                if (waiting) info.addView(btn("עריכת תזמון", false) { panel.dismiss(); edit(item, warnings) })
+                if (waiting) info.addView(btn("עריכת תזמון", false) { panel.dismiss(); edit(item) })
                 if (recoverable) info.addView(btn("שחזר טקסט לטיוטה", false) {
                     val field = activeInput
                     fun canRestore() = current() && field != null && field === activeInput &&
@@ -2429,7 +2429,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     return@thread
                 }
             }
-            var created: Boolean? = null
+            var claim: RetryLedger.Claim? = null
             val result = messageResult(edit, checkAccess = {
                 val access = if (extra == null) requireSend(bot, chat, SendKind.TEXT)
                     else extraAccess(bot, owner, extra, params)
@@ -2439,7 +2439,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 val client = api(bot)
                 // A form belongs to the field that opened it, even during slow permission checks.
                 if (extra != null && field !== activeInput) throw ApiException("יעד השליחה השתנה")
-                created = try {
+                claim = try {
                     store.claimSend(bot.getLong("id"), scope, submitted, confirmed = prompt == null)
                 } catch (e: ApiException) {
                     throw e
@@ -2459,7 +2459,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 res
             }, save = { updates.saveMessage(bot, it, outgoing = true, sentThread = owner.threadId) })
             val finalResult = try {
-                created?.let { ledger.finish(scope, submitted, it, result) }
+                claim?.let { ledger.complete(it, result) }
                 result
             } catch (_: Exception) {
                 // Never convert a remote success into a failed send. The old fence is conservative.
@@ -2822,7 +2822,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         val target = buildString {
             if (prior) append("ייתכן שהעלאה קודמת מסוג זה לאותו יעד כבר נשלחה. לא נבדק אם זה אותו קובץ. " +
-                "בדקו את השיחה לפני שליחה נוספת. אם השליחה הנוספת תאושר בטלגרם, האזהרה תוסר.\n\n")
+                "בדקו את השיחה לפני שליחה נוספת. שליחה נוספת לא תסיר את האזהרה הקודמת.\n\n")
             append("בוט: ").append(bot.optString("name")).append("\nשיחה: ").append(chatTitle(chat))
             if (chat.isForum()) append("\nנושא: ").append(if (owner.threadId > 0) owner.threadId.toString() else "כללי")
             file.reply?.let { append("\nבתגובה להודעה ").append(it.optLong("id")) }
@@ -2856,14 +2856,14 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 onUploadProgress(owner.scope)
                 thread {
                     val marker = SubmittedMessage.forUpload(file.type)
-                    var created: Boolean? = null
+                    var claim: RetryLedger.Claim? = null
                     val result = attempt.run(submit = {
                         val access = requireSend(bot, chat, file.type.kind)
                         checkQuote(bot, owner, access, file.parameters)
                         store.requireUploadChat(bot.getLong("id"), owner.scope)
                         sendFile(bot, file, attempt) {
                             app.uploadChanged(attempt)
-                            created = try {
+                            claim = try {
                                 store.claimSend(bot.getLong("id"), owner.scope, marker, confirmed = prior)
                             } catch (e: ApiException) {
                                 throw e
@@ -2874,7 +2874,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                         }
                     }, save = { updates.saveMessage(bot, it, outgoing = true, sentThread = owner.threadId) })
                     val finalResult = try {
-                        created?.let { store.retryLedger.finish(owner.scope, marker, it,
+                        claim?.let { store.retryLedger.complete(it,
                             MessageResult(result.accepted, uncertain = result.uncertain)) }
                         result
                     } catch (_: Exception) {
