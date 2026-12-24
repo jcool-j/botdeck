@@ -8,7 +8,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 
-class ApiException(msg: String, val code: Int? = null, val retryAfter: Int? = null, val rejected: Boolean = false) : Exception(msg)
+open class ApiException(msg: String, val code: Int? = null, val retryAfter: Int? = null, val rejected: Boolean = false) : Exception(msg)
 
 // Keep raw protocol details for internal classification only.
 internal fun ApiException.displayMessage(): String = when (code) {
