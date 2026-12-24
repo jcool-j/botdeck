@@ -3264,34 +3264,62 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun promoteDialog(bot: JSONObject, chat: JSONObject) {
         val uid = input("מזהה משתמש", type = InputType.TYPE_CLASS_NUMBER)
         val owner = draft
-        fun active() = draft === owner && currentBot === bot && store.isCurrent(bot) && !isFinishing && !isDestroyed
+        val request = Any()
+        adminRequest = request
+        val botId = bot.getLong("id")
+        val chatId = chat.getLong("id")
+        val revision = bot.getString("credential_revision")
+        fun checkContext() {
+            if (adminRequest !== request || !store.isCurrentCredential(botId, revision) ||
+                store.chats(botId).none { it.optLong("id") == chatId })
+                throw ApiException("ההקשר השתנה. יש לפתוח את הפעולה מחדש")
+        }
+        fun active() = adminRequest === request && draft === owner && currentBot === bot &&
+            store.isCurrent(bot) && !isFinishing && !isDestroyed
         dialog("ניהול מנהל", form(uid), "המשך") {
             if (!active()) return@dialog
             val id = uid.text.toString().toLongOrNull()?.takeIf { it > 0 && it != bot.optLong("id") }
                 ?: throw ApiException("יש להזין מזהה משתמש אחר ותקין")
             val target = root
             bgTask {
+                checkContext()
                 val access = requireOp(bot, chat, ChatOp.PROMOTE)
                 fun params() = JSONObject().put("chat_id", chat.optLong("id")).put("user_id", id)
                 val member = api(bot).callObj("getChatMember", params())
                 val status = member.optString("status")
                 if (!member.matchesAdminUser(id) || status == "creator" || status == "administrator" && member.opt("can_be_edited") != true)
                     throw ApiException("הבוט אינו יכול לערוך את ההרשאות של המשתמש הזה")
+                fun identity(value: JSONObject): List<Any> {
+                    val user = value.optJSONObject("user")
+                    if (!value.matchesAdminUser(id) || user == null || user.opt("is_bot") !is Boolean ||
+                        (user.opt("first_name") as? String).isNullOrBlank())
+                        throw ApiException("לא ניתן לאמת את זהות המשתמש")
+                    return listOf(userName(user), user.optString("username"), user.getBoolean("is_bot"),
+                        value.keys().asSequence().filter { it != "user" }.associateWith { value.opt(it).toString() })
+                }
+                val shown = identity(member)
+                val user = member.getJSONObject("user")
+                val identities = listOf(managementIdentity("בוט", bot.optString("name"), botId),
+                    managementIdentity(if (access.kind == ChatKind.CHANNEL) "ערוץ" else "קבוצה", chatTitle(chat), chatId),
+                    managementIdentity("משתמש", userName(user), id)).joinToString("\n\n")
                 val all = promotionRights(access.kind)
                 fun promoteNew(selected: Set<String>): String {
+                    checkContext()
                     if (selected.isEmpty() || status !in setOf("member", "restricted")) throw ApiException("לא נבחרו הרשאות")
                     val fresh = requireOp(bot, chat, ChatOp.PROMOTE)
                     val activeRights = promotionRights(fresh.kind).map { it.first }.toSet()
-                    if (!selected.all { it in activeRights && fresh.hasRight(it) }) throw ApiException("הרשאות הבוט השתנו")
+                    if (fresh.kind != access.kind || !selected.all { it in activeRights && fresh.hasRight(it) })
+                        throw ApiException("הרשאות הבוט השתנו")
                     val current = api(bot).callObj("getChatMember", params())
                     if (!current.matchesAdminUser(id) || current.optString("status") == "creator" || current.optString("status") == "administrator")
                         throw ApiException("המשתמש אינו ניתן לעריכה")
-                    if (current.optString("status") != status ||
+                    if (identity(current) != shown || current.optString("status") != status ||
                         status == "restricted" && !current.optBoolean("is_member"))
                         throw ApiException("מעמד המשתמש השתנה. יש לפתוח את התפריט מחדש.")
                     val payload = params().put("is_anonymous", selected.isNotEmpty() && current.optBoolean("is_anonymous"))
                     activeRights.forEach { key -> payload.put(key, key in selected) }
                     payload.put("can_send_welcome_messages", false)
+                    checkContext()
                     if (!api(bot).callBool("promoteChatMember", payload)) throw ApiException("טלגרם לא אישרה את השינוי")
                     return "נשמר"
                 }
@@ -3304,9 +3332,22 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                             val checked = BooleanArray(grantable.size)
                             AlertDialog.Builder(this).setTitle("בחר הרשאות")
                                 .setMultiChoiceItems(grantable.map { it.second }.toTypedArray(), checked) { _, i, isChecked -> checked[i] = isChecked }
-                                .setNegativeButton("ביטול", null).setPositiveButton("קדם") { _, _ ->
+                                .setNegativeButton("ביטול", null).setPositiveButton("המשך לאישור") { _, _ ->
                                     val selected = grantable.filterIndexed { i, _ -> checked[i] }.map { it.first }.toSet()
-                                    if (selected.isNotEmpty()) bgTask { promoteNew(selected) } else toast("לא נבחרו הרשאות")
+                                    if (!active()) return@setPositiveButton
+                                    if (selected.isEmpty()) {
+                                        toast("לא נבחרו הרשאות")
+                                    } else {
+                                        val labels = grantable.filter { it.first in selected }.joinToString(" · ") { it.second }
+                                        var confirmed = false
+                                        dialog("אישור קידום מנהל", form(tv(identities + "\n\nהרשאות שיינתנו: $labels" +
+                                            "\nניהול בסיסי עשוי להתווסף אוטומטית בהתאם לכללי טלגרם.")), "קדם מנהל", true) {
+                                            if (!confirmed && active()) {
+                                                confirmed = true
+                                                bgTask { promoteNew(selected) }
+                                            }
+                                        }
+                                    }
                                 }.create().present()
                         })
                     }
@@ -3319,14 +3360,24 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                         })
                         if (access.kind == ChatKind.SUPERGROUP) items.add("כותרת מנהל מותאמת" to {
                             val title = input("כותרת")
-                            dialog("כותרת מנהל", form(title)) {
-                                val value = title.text.toString()
-                                bgTask {
-                                    requireOp(bot, chat, ChatOp.PROMOTE)
-                                    val fresh = api(bot).callObj("getChatMember", params())
-                                    if (!fresh.matchesAdminUser(id) || fresh.opt("status") != "administrator" ||
-                                        fresh.opt("can_be_edited") != true) throw ApiException("המנהל אינו ניתן לעריכה")
-                                    api(bot).callBool("setChatAdministratorCustomTitle", params().put("custom_title", value)); "נשמר"
+                            title.setText(member.optString("custom_title"))
+                            var confirmed = false
+                            dialog("כותרת מנהל", form(tv(identities), tv("כותרת קיימת: " +
+                                member.optString("custom_title").ifBlank { "ללא כותרת" }), title), "שמור כותרת", true) {
+                                if (!confirmed && active()) {
+                                    val value = title.text.toString()
+                                    if (value.codePointCount(0, value.length) > 16)
+                                        throw ApiException("הכותרת יכולה להכיל עד 16 תווים")
+                                    confirmed = true
+                                    bgTask {
+                                        checkContext()
+                                        requireOp(bot, chat, ChatOp.PROMOTE)
+                                        val fresh = api(bot).callObj("getChatMember", params())
+                                        if (identity(fresh) != shown || fresh.opt("status") != "administrator" ||
+                                            fresh.opt("can_be_edited") != true) throw ApiException("פרטי המנהל השתנו")
+                                        checkContext()
+                                        api(bot).callBool("setChatAdministratorCustomTitle", params().put("custom_title", value)); "נשמר"
+                                    }
                                 }
                             }
                         })

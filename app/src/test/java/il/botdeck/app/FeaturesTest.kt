@@ -1055,6 +1055,43 @@ class FeaturesTest {
         assertTrue(adminFields(ChatKind.SUPERGROUP).keys.all { !payload.getBoolean(it) })
     })
 
+    private fun openNewPromotion(): AlertDialog {
+        app.panelMember = adminFixture(true)
+        app.adminTarget = JSONObject("""{"status":"member","user":{"id":42,"is_bot":false,"first_name":"דנה"}}""")
+        openManagementMenu()
+        choose("נהל הרשאות מנהל")
+        dialog().window!!.decorView.tree().filterIsInstance<EditText>().single().setText("42")
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { dialog()?.isShowing == true && dialog().listView != null }
+        choose("קדם עם הרשאות נבחרות")
+        choose("הצמדת הודעות")
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { mediaLabel("אישור קידום מנהל") != null }
+        val body = mediaLabel("בוט:")!!.text.toString()
+        for (value in listOf("Fixture", "פורום", "דנה", "42", "הצמדת הודעות")) assertTrue(body.contains(value))
+        assertTrue(app.moderationWrites.isEmpty())
+        return dialog()
+    }
+
+    @Test fun newPromotionRequiresNamedConfirmationAndWritesOnlyOnce() = runScreen(::mentionForum, {
+        val review = openNewPromotion()
+        review.getButton(AlertDialog.BUTTON_POSITIVE).apply { performClick(); performClick() }
+        await { app.moderationWrites.isNotEmpty() }
+        val (method, payload) = app.moderationWrites.single()
+        assertEquals("promoteChatMember", method)
+        assertEquals(42L, payload.getLong("user_id"))
+        assertTrue(payload.getBoolean("can_pin_messages"))
+        assertFalse(payload.getBoolean("can_delete_messages"))
+    })
+
+    @Test fun changedPromotionIdentityPreventsWrite() = runScreen(::mentionForum, {
+        val review = openNewPromotion()
+        app.adminTarget!!.getJSONObject("user").put("first_name", "אחר")
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("מעמד המשתמש השתנה") == true }
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
     private fun reviewMember(release: Boolean = false): AlertDialog {
         app.moderation = true
         if (release) app.memberStatus = "kicked"

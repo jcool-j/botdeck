@@ -154,7 +154,7 @@ internal class OfflineApp : BotDeckApp() {
                     memberChecks.incrementAndGet()
                     """{"ok":true,"result":{"status":"$memberStatus","user":{"id":$memberId,"is_bot":false,"first_name":"דנה"}}}"""
                 }
-                "banChatMember", "unbanChatMember", "unpinAllChatMessages", "promoteChatMember", "restrictChatMember" -> {
+                "banChatMember", "unbanChatMember", "unpinAllChatMessages", "promoteChatMember", "restrictChatMember", "setChatAdministratorCustomTitle" -> {
                     moderationWrites.add(target.path.substringAfterLast('/') to JSONObject(body.toString("UTF-8")))
                     """{"ok":true,"result":true}"""
                 }
