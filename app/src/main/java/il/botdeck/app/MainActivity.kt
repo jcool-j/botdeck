@@ -492,7 +492,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             orientation = LinearLayout.VERTICAL; setPadding(0, dp(if (isChat) 10 else 0), 0, dp(8))
             if (isChat) gravity = Gravity.BOTTOM
         }
-        if (dialogList == null) scroll.addView(content) else dialogList.addHeaderView(content, null, false)
+        if (dialogList == null) scroll.addView(content) else dialogList.addHeaderView(content, null, true)
         if (isChat) {
             val frame = FrameLayout(this)
             frame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
@@ -592,6 +592,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             addView(View(this@MainActivity).apply { setBackgroundColor(LINE) },
                 LayoutParams(-1, 1).apply { marginStart = dp(77) })
         }
+
+        fun open() = row.performClick()
 
         fun bind(title: String, sub: String, id: Long, time: String? = null,
                  action: () -> Unit, options: () -> Unit) {
@@ -844,6 +846,12 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             clipToPadding = false
             isSaveEnabled = false
             itemsCanFocus = true
+            // In keyboard mode ListView skips disabled headers when restoring position zero.
+            setOnItemClickListener { _, row, index, _ ->
+                if (dialogs !== this@DialogAdapter) return@setOnItemClickListener
+                if (index == 0) openDeviceSearch(bot)
+                else (row as? DialogRow)?.open()
+            }
         }
 
         override fun getCount() = chats.size

@@ -325,11 +325,20 @@ class FeaturesTest {
         assertTrue(list.adapter.hasStableIds())
         assertTrue(first.size in 1..12)
         assertEquals(1000L, first.first().tag)
+        // Incremental scrolling feeds the recycle bin. A direct position jump may
+        // allocate new children before the old ones are detached at layout end.
+        val originalIds = first.associateWith { it.tag }
+        var rebound = false
+        repeat(16) {
+            list.scrollListBy(90)
+            layout()
+            rebound = rebound || rows().any { it in originalIds && it.tag != originalIds[it] }
+        }
+        assertTrue("Scrolled rows should bind a different chat", rebound)
         list.setSelectionFromTop(93, -5)
         layout()
         assertTrue(rows().size in 1..12)
         assertEquals(1092L, rows().first().tag)
-        assertTrue(rows().any { it in first })
         assertTrue(label("פריט 1092/40!").isShown)
         assertTrue(control("אפשרויות עבור שיחה 1092").isShown)
         val before = rows()

@@ -91,6 +91,17 @@ and the existing avatar styling. The Android ListView adapter and LocalSearch.kt
 use BotDeck's local keys and retained messages. BotDeck does not import SearchViewPager,
 account services, remote search, recent searches or Telegram's contact database.
 
+## Long lists and chat updates (2026-12-24)
+
+[DialogsActivity.java](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java#L2030-L2048)
+captures the first visible dialog and its top offset. See also the adapter at
+[lines 4562–4569](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java#L4562-L4569).
+BotDeck adapts this to an Android ListView with a search header, stable local
+chat IDs and a per-screen adapter. DialogRow keeps the existing DialogCell
+geometry and avatar styling. MessageRows.kt is BotDeck's own local update
+algorithm for the existing ReplyCell and TelegramBubble views. There are no
+new assets, client dependencies, history requests or persistent caches.
+
 ## Offline previews
 
 These are Robolectric API 34 native renders of the activity content at 390 × 790 mdpi,
