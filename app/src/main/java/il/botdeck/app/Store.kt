@@ -58,7 +58,7 @@ class Store internal constructor(
         synchronized(this) {
             if (!isCurrentCredential(botId, scope.credential)) throw ApiException("חיבור הבוט השתנה")
             if (message.isUpload) requireUploadChat(botId, scope)
-            retryLedger.claim(scope, message, confirmed)
+            retryLedger.begin(scope, message, confirmed)
         }
 
     init {
