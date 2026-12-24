@@ -253,6 +253,62 @@ class ScheduledTextTest {
         assertEquals(ScheduleState.SENT, queue.lookup(7, scope)!!.state)
     }
 
+    private fun manual(formatted: Boolean = false): SubmittedMessage = SubmittedMessage(text, null,
+        JSONObject().put("chat_id", scope.chat).put("text", text).apply {
+            if (formatted) put("parse_mode", "HTML")
+        })
+
+    @Test fun uncertaintyIsCheckedAtConfirmationAndAgainBeforeScheduledWrite() {
+        val manual = manual(formatted = true)
+        val ledger = app.store.retryLedger
+        val earlier = app.store.claimSend(7, scope, manual, false)
+        ledger.complete(earlier, MessageResult(false, uncertain = true))
+        assertTrue(runCatching { queue.schedule(7, scope, text, due) }.exceptionOrNull() is RetryConflict)
+        assertTrue(jobs.allPendingJobs.isEmpty())
+        assertTrue(ledger.dismiss(scope, manual))
+        val id = queue.schedule(7, scope, text, due)
+        val later = app.store.claimSend(7, scope, manual, false)
+        ledger.complete(later, MessageResult(false, uncertain = true))
+        time = due
+        app.releaseSend.countDown()
+        queue.deliver(id)
+        queue.deliver(id)
+        assertEquals(0, app.textWrites.get())
+        assertEquals(ScheduleState.DUPLICATE_RISK, queue.lookup(7, scope)!!.state)
+        assertEquals(text, queue.lookup(7, scope)!!.text)
+        assertTrue(ledger.snapshot(scope.credential).exact(scope, manual))
+    }
+
+    @Test fun scheduledWriteBlocksManualEvenIfConfirmedWhileActiveAndWarnsAfterLostReply() {
+        val id = queue.schedule(7, scope, text, due)
+        val ledger = app.store.retryLedger
+        val manual = manual()
+        time = due
+        app.sendFailure = "disconnect"
+        val worker = thread { queue.deliver(id) }
+        try {
+            assertTrue(app.sending.await(4, TimeUnit.SECONDS))
+            assertTrue(ledger.snapshot(scope.credential).exact(scope, manual))
+            for (confirmed in listOf(false, true)) {
+                assertTrue(runCatching { app.store.claimSend(7, scope, manual, confirmed) }
+                    .exceptionOrNull() is RetryConflict)
+            }
+            assertFalse(ledger.dismiss(scope, manual))
+        } finally {
+            app.releaseSend.countDown()
+            worker.join(4000)
+        }
+        assertFalse(worker.isAlive)
+        assertEquals(1, app.textWrites.get())
+        assertEquals(ScheduleState.UNCERTAIN, queue.lookup(7, scope)!!.state)
+        assertTrue(queue.dismiss(7, scope, id))
+        assertTrue(ledger.snapshot(scope.credential).exact(scope, manual))
+        assertTrue(runCatching { app.store.claimSend(7, scope, manual, false) }
+            .exceptionOrNull() is RetryConflict)
+        ledger.complete(app.store.claimSend(7, scope, manual, true), MessageResult(true))
+        assertFalse(ledger.snapshot(scope.credential).needsConfirmation(scope, manual))
+    }
+
     @Test fun durableFenceSurvivesOverlappingWorkerLostReplyAndReopen() {
         val id = queue.schedule(7, scope, text, due)
         time = due
