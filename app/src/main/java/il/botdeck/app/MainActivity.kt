@@ -2223,6 +2223,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     ScheduleState.WAITING -> "ממתינה לשליחה"
                     ScheduleState.BLOCKED -> "לא נשלחה · לא ניתן לאמת את המועד, החיבור או ההרשאות"
                     ScheduleState.MISSED -> "המועד עבר · לא נשלחה"
+                    ScheduleState.INTERRUPTED -> "התזמון אינו פעיל במערכת · לא נשלחה"
                     ScheduleState.REJECTED -> "טלגרם דחתה את השליחה"
                     ScheduleState.SENT -> "טלגרם אישרה את השליחה"
                     ScheduleState.CANCELLED -> "התזמון בוטל"
@@ -2232,7 +2233,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 val info = form(tv(target), tv("‎${clock.display(item.due)} · $title", 16f, INK, true))
                 if (item.text.isNotBlank()) info.addView(tv(item.text))
                 if (waiting) info.addView(tv(note, 14f, MUTED))
-                val recoverable = item.state in setOf(ScheduleState.MISSED, ScheduleState.BLOCKED, ScheduleState.REJECTED)
+                val recoverable = item.state in setOf(ScheduleState.MISSED, ScheduleState.BLOCKED, ScheduleState.INTERRUPTED, ScheduleState.REJECTED)
                     && item.text.isNotBlank()
                 if (item.state == ScheduleState.UNCERTAIN && item.text.isNotBlank())
                     info.addView(tv("הטקסט נשמר לעיון. לפני שליחה נוספת יש לוודא שההודעה לא הגיעה.", 14f, MUTED))

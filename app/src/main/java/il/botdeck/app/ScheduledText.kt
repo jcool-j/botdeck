@@ -10,7 +10,7 @@ import java.util.UUID
 internal const val MAX_DELAY_MS = 5 * 60_000L
 
 internal enum class ScheduleState {
-    WAITING, MISSED, BLOCKED, REJECTED, UNCERTAIN, SENT, CANCELLED
+    WAITING, MISSED, BLOCKED, INTERRUPTED, REJECTED, UNCERTAIN, SENT, CANCELLED
 }
 
 // Keep sensitive fields out of toString, job parameters, logs and saved instance state.
@@ -47,6 +47,7 @@ private fun scheduleRoute(revision: String, chat: Long?) =
 internal interface ScheduleWake {
     fun register(job: Int, id: String, delay: Long): Boolean
     fun cancel(job: Int)
+    fun registered(job: Int, id: String): Boolean
 }
 
 /** One immutable, manually confirmed plain text per bot credential/chat/topic. All calls off the UI thread. */
@@ -94,11 +95,20 @@ internal class ScheduleQueue(
     fun lookup(bot: Long, scope: SendScope): ScheduledText? {
         if (!app.store.isCurrentCredential(bot, scope.credential)) return null
         val route = ScheduledText("", bot, scope, 0, "", "", false).route
-        val item = read(readableDatabase, "route", route)?.second ?: return null
+        val (job, item) = read(readableDatabase, "route", route) ?: return null
         check(item.bot == bot && item.scope == scope)
-        if (item.state == ScheduleState.WAITING && now() - item.due > MAX_DELAY_MS) {
-            transition(item, ScheduleState.MISSED)
-            return read(readableDatabase, "id", item.id)?.second
+        if (item.state == ScheduleState.WAITING) {
+            val next = when {
+                now() - item.due > MAX_DELAY_MS -> ScheduleState.MISSED
+                item.id !in active && !wake.registered(job, item.id) -> ScheduleState.INTERRUPTED
+                else -> null
+            }
+            if (next != null) {
+                // Never silently recreate a missing job (for example after force stop).
+                // The compare-and-set cannot overwrite an already claimed delivery.
+                transition(item, next)
+                return read(readableDatabase, "id", item.id)?.second
+            }
         }
         return item
     }
@@ -169,9 +179,12 @@ internal class ScheduleQueue(
     // Do not allow a user to dismiss the crash fence while this process is awaiting a reply.
     private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    fun deliver(id: String, stopped: () -> Boolean = { false }) {
-        if (!active.add(id)) return
+    /** True only if a concurrent preflight still owns an unclaimed row.
+     * A redelivered job must not report success and disappear in this case. */
+    fun deliver(id: String, stopped: () -> Boolean = { false }): Boolean {
+        if (!active.add(id)) return read(readableDatabase, "id", id)?.second?.state == ScheduleState.WAITING
         try { execute(id, stopped) } finally { active.remove(id) }
+        return false
     }
 
     private fun execute(id: String, stopped: () -> Boolean) {

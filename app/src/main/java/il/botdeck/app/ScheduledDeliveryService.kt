@@ -25,6 +25,9 @@ internal class AndroidScheduleWake(context: Context) : ScheduleWake {
     }
 
     override fun cancel(job: Int) = scheduler.cancel(job)
+
+    override fun registered(job: Int, id: String): Boolean =
+        scheduler.getPendingJob(job)?.extras?.getString("id") == id
 }
 
 class ScheduledDeliveryService : JobService() {
@@ -35,13 +38,14 @@ class ScheduledDeliveryService : JobService() {
         val stop = AtomicBoolean()
         running.put(params.jobId, stop)?.set(true)
         thread(name = "BotDeck scheduled text") {
+            var retryUnclaimed = false
             try {
-                (application as BotDeckApp).schedules.deliver(id, stop::get)
+                retryUnclaimed = (application as BotDeckApp).schedules.deliver(id, stop::get)
             } catch (_: Exception) {
                 // Never log request data. A failed read/claim cannot authorize a write.
             } finally {
                 mainExecutorCompat.post {
-                    if (running.remove(params.jobId, stop)) jobFinished(params, false)
+                    if (running.remove(params.jobId, stop)) jobFinished(params, retryUnclaimed)
                 }
             }
         }

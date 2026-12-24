@@ -99,6 +99,7 @@ class ScheduledTextTest {
         queue = open(object : ScheduleWake {
             override fun register(job: Int, id: String, delay: Long) = false
             override fun cancel(job: Int) = error("unexpected cancel")
+            override fun registered(job: Int, id: String) = AndroidScheduleWake(app).registered(job, id)
         })
         assertTrue(runCatching { queue.schedule(7, scope, "שינוי", due, id) }.isFailure)
         assertEquals(id, queue.lookup(7, scope)!!.id)
@@ -192,6 +193,36 @@ class ScheduledTextTest {
         assertEquals(1, app.textWrites.get())
         assertEquals(ScheduleState.REJECTED, queue.lookup(7, scope)!!.state)
         assertEquals(text, queue.lookup(7, scope)!!.text)
+    }
+
+    @Test fun missingJobIsNotSilentlyRecreatedAndTextCanBeRecovered() {
+        val id = queue.schedule(7, scope, text, due)
+        jobs.cancelAll()
+        assertEquals(ScheduleState.INTERRUPTED, queue.lookup(7, scope)!!.state)
+        assertEquals(text, queue.lookup(7, scope)!!.text)
+        time = due
+        assertFalse(queue.deliver(id))
+        assertEquals(0, app.textWrites.get())
+        assertTrue(jobs.allPendingJobs.isEmpty())
+    }
+
+    @Test fun redeliveryDuringStoppedPreflightRequestsAnotherWakeBeforeClaim() {
+        val id = queue.schedule(7, scope, text, due)
+        val stopped = java.util.concurrent.atomic.AtomicBoolean()
+        app.holdAccess = true
+        time = due
+        val worker = thread { queue.deliver(id, stopped::get) }
+        assertTrue(app.accessStarted.await(4, TimeUnit.SECONDS))
+        stopped.set(true)
+        assertTrue(queue.deliver(id))
+        app.releaseAccess.countDown()
+        worker.join(4000)
+        assertFalse(worker.isAlive)
+        assertEquals(ScheduleState.WAITING, queue.lookup(7, scope)!!.state)
+        app.releaseSend.countDown()
+        assertFalse(queue.deliver(id))
+        assertEquals(1, app.textWrites.get())
+        assertEquals(ScheduleState.SENT, queue.lookup(7, scope)!!.state)
     }
 
     @Test fun durableFenceSurvivesOverlappingWorkerLostReplyAndReopen() {
