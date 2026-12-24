@@ -195,7 +195,7 @@ class FeaturesTest {
     @Test @Config(qualifiers = "en-rUS-w360dp-h580dp")
     fun replyingAtBottomAfterOpeningSearchHitStaysAtBottom() = runScreen(::conversation, {
         searchFor("הודעה 2 לדוגמה")
-        choose("שיחה")
+        openResult("שיחה")
         click("רענן")
         await { views().filterIsInstance<EditText>().single().isEnabled }
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
@@ -403,11 +403,13 @@ class FeaturesTest {
 
     @Test fun quoteNavigationStaysLocalAndDoesNotLeakIntoANewChatSession() = runScreen(::conversation, {
         searchFor("הודעה 25 לדוגמה")
-        choose("שיחה")
+        openResult("שיחה")
         tapQuote()
         assertTrue(returnButton().isShown)
         assertEquals(0, app.accesses.get())
         views().first { it.contentDescription == "חזרה" }.performClick()
+        waitResults(1)
+        control("סגירת החיפוש").performClick()
         click("שיחה")
         assertFalse(returnButton().isShown)
     })
@@ -656,7 +658,7 @@ class FeaturesTest {
     }, { controller ->
         try {
             searchFor("כניסה ייחודית")
-            choose("פורום")
+            openResult("פורום")
             control("חיפוש בשיחה").performClick()
             assertEquals("חיפוש בנושא הנוכחי", findField().hint)
             findText("שלום")
@@ -683,17 +685,142 @@ class FeaturesTest {
         } finally { app.store.removeBot(8) }
     })
 
-    private fun searchFor(query: String) {
+    private fun results() = views().filterIsInstance<android.widget.ListView>().single()
+    private fun waitResults(count: Int) {
+        await { results().count == count }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(250))
+    }
+
+    private fun searchFor(query: String, count: Int = 1) {
         click("Fixture")
         click("חיפוש במכשיר")
-        shadowOf(Looper.getMainLooper()).idle()
-        val search = dialog()
-        val input = search.window!!.decorView.tree().filterIsInstance<EditText>().single()
-        assertEquals(View.LAYOUT_DIRECTION_RTL, input.layoutDirection)
-        input.setText(query)
-        search.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
-        await { dialog() !== search && dialog()?.isShowing == true }
+        assertEquals(View.LAYOUT_DIRECTION_RTL, findField().layoutDirection)
+        assertFalse(findField().isSaveEnabled)
+        findText(query)
+        waitResults(count)
     }
+
+    private fun openResult(prefix: String) {
+        val list = results()
+        val index = (0 until list.count).first { list.getItemAtPosition(it).toString().startsWith(prefix) }
+        val row = list.getChildAt(index - list.firstVisiblePosition)
+        assertNotNull("Result should be visible", row)
+        list.performItemClick(row, index, list.getItemIdAtPosition(index))
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Suppress("DEPRECATION")
+    @Test @Config(qualifiers = "en-rUS-w360dp-h580dp")
+    fun globalSearchRestoresVisibleRowSelectionAndCursorAcrossRotationAndReorder() =
+        runScreen(::conversation, { controller ->
+            searchFor("לדוגמה", 25)
+            findField().setSelection(2)
+            results().setSelectionFromTop(9, -7)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+            fun assertAnchor() {
+                val row = results().getChildAt(0)
+                assertEquals(ResultKey(22, 0, 16), row.tag)
+                assertEquals(-7, row.top - results().paddingTop)
+                assertEquals("לדוגמה", findField().text.toString())
+                assertEquals(2, findField().selectionStart)
+            }
+            assertAnchor()
+            controller.recreate()
+            activity = controller.get()
+            waitResults(25)
+            assertAnchor()
+            openResult("שיחה\nהודעה 15 ")
+            assertTrue((label("הודעה 15 לדוגמה").parent as ReplyCell).isActivated)
+            controller.recreate()
+            activity = controller.get()
+            app.updates.saveMessage(app.store.bots().single(), JSONObject("""{"message_id":30,
+                "text":"עדכון לדוגמה","chat":{"id":22,"type":"private","first_name":"שיחה"}}"""))
+            activity.onBackPressed()
+            waitResults(26)
+            assertAnchor()
+            val selected = results().getChildAt(1)
+            assertEquals(ResultKey(22, 0, 15), selected.tag)
+            assertTrue(selected.isActivated)
+            assertTrue(selected.contentDescription.startsWith("התוצאה שנפתחה"))
+            openResult("שיחה\nהודעה 14 ")
+            app.store.deleteMessage(app.store.bots().single(), 22, 14)
+            control("חזרה").performClick()
+            waitResults(25)
+            assertAnchor()
+            assertFalse(views().any { it.tag == ResultKey(22, 0, 14) || it.isActivated && it.tag is ResultKey })
+            activity.onBackPressed()
+            assertTrue(label("חיפוש במכשיר").isShown)
+            assertEquals(0, app.accesses.get())
+        })
+
+    @Suppress("DEPRECATION")
+    @Test @Config(qualifiers = "en-rUS-w320dp-h580dp-night")
+    fun globalSearchSeparatesTopicsChatsAndBotsAndClearsOnExit() = runScreen({ bot ->
+        val other = app.store.saveBot(JSONObject("""{"id":8,"first_name":"שני"}"""), "8:fixture")
+        fun put(owner: JSONObject, chat: Int, thread: Int, title: String, text: String) {
+            app.updates.saveMessage(owner, JSONObject("""{"message_id":$thread,"message_thread_id":$thread,
+                "is_topic_message":true,"chat":{"id":$chat,"type":"supergroup","title":"$title","is_forum":true}}""")
+                .put("text", text))
+        }
+        put(bot, -100, 10, "קבוצה", "שָׁלוֹם א")
+        put(bot, -100, 20, "קבוצה", "שלום ב")
+        put(bot, -200, 10, "אחר", "שלום ג")
+        put(other, -100, 10, "קבוצה", "שלום פרטי")
+    }, {
+        try {
+            searchFor("שלום", 3)
+            openResult("קבוצה · נושא ‎#10")
+            assertTrue(label("שָׁלוֹם א").isShown)
+            click("בחירת נושא")
+            choose("נושא ‎#20")
+            assertTrue(label("שלום ב").isShown)
+            control("חזרה").performClick()
+            waitResults(3)
+            assertTrue(views().single { it.tag == ResultKey(-100, 10, 10) }.isActivated)
+            openResult("אחר")
+            assertTrue(label("שלום ג").isShown)
+            assertFalse(views().filterIsInstance<TextView>().any { it.text == "שלום ב" })
+            activity.onBackPressed()
+            waitResults(3)
+            assertTrue(views().single { it.tag == ResultKey(-200, 10, 10) }.isActivated)
+            control("ניקוי החיפוש").performClick()
+            assertTrue(findField().text.isEmpty())
+            assertEquals(0, results().count)
+            findText("שלום")
+            waitResults(3)
+            control("סגירת החיפוש").performClick()
+            control("Fixture · החלפת בוט").performClick()
+            choose("שני")
+            click("חיפוש במכשיר")
+            assertTrue(findField().text.isEmpty())
+            findText("שלום")
+            waitResults(1)
+            assertTrue(results().getItemAtPosition(0).toString().endsWith("שלום פרטי"))
+            assertEquals(0, app.accesses.get())
+            assertEquals(0, app.downloads.get())
+            assertEquals(0, app.sends.get())
+        } finally { app.store.removeBot(8) }
+    })
+
+    @Test fun globalSearchRechecksDeletedAndHiddenResultsBeforeOpening() = runScreen(::conversation, {
+        searchFor("הודעה 1 לדוגמה")
+        val bot = app.store.bots().single()
+        app.store.deleteMessage(bot, 22, 1)
+        openResult("שיחה")
+        waitForCount("לא נמצאו תוצאות במכשיר")
+        assertEquals(0, results().count)
+        findText("שיחה")
+        waitResults(1)
+        openResult("שיחה")
+        assertTrue(label("תצוגה מקומית").isShown)
+        control("חזרה").performClick()
+        waitResults(1)
+        app.store.hideChat(bot, 22)
+        openResult("שיחה")
+        waitForCount("לא נמצאו תוצאות במכשיר")
+        assertEquals("שיחה", findField().text.toString())
+        assertEquals(0, app.accesses.get())
+    })
 
     @Test fun offlineSearchOpensCaptionAndDocumentIsSharedOnlyAfterConfirmation() = runScreen({ bot ->
         app.updates.saveMessage(bot, JSONObject("""{"message_id":4,"caption":"שָׁלוֹם",
@@ -701,7 +828,7 @@ class FeaturesTest {
             "chat":{"id":22,"type":"private","first_name":"Chat"}}"""))
     }, {
         searchFor("שלום")
-        choose("Chat")
+        openResult("Chat")
         assertTrue(label("שָׁלוֹם").isShown)
         assertEquals(0, app.accesses.get())
         assertEquals(0, app.downloads.get())
@@ -730,7 +857,7 @@ class FeaturesTest {
         }, { controller ->
             assertTrue(app.polling.await(5, TimeUnit.SECONDS))
             searchFor("הודעה שמורה")
-            choose("Forum")
+            openResult("Forum")
             fun assertLocalMatch() {
                 val matchedBubble = label("הודעה שמורה").parent as View
                 assertTrue(matchedBubble.isActivated)

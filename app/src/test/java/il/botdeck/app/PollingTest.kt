@@ -231,6 +231,20 @@ class PollingTest {
         assertTrue(store.search(bot, "כתוב").isEmpty())
     }
 
+    @Test fun staleCredentialsAndWrongTopicCannotReopenDeviceHits() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        store.saveChats(7, listOf(JSONObject("""{"id":-10,"title":"פורום","type":"supergroup","is_forum":true}""")))
+        store.saveMessages(7, -10, listOf(JSONObject("""{"id":12,"thread":3,"text":"כִּתוב"}""")))
+        val key = store.search(bot, "כתוב").single().key
+        assertNotNull(store.resolveHit(bot, key, "כתוב"))
+        assertNull(store.resolveHit(bot, key.copy(threadId = 5), "כתוב"))
+        assertNull(store.resolveHit(bot, key, "משהו אחר"))
+        store.saveBot(me, "7:replacement")
+        assertTrue(store.search(bot, "פורום").isEmpty())
+        assertNull(store.resolveHit(bot, key, "כתוב"))
+    }
+
     @Test fun topicsFromDifferentBotsAndChatsAreIsolated() {
         val store = openStore()
         val first = store.saveBot(me, "7:fixture")

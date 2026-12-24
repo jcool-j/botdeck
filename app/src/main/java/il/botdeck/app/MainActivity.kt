@@ -51,8 +51,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val revision: String,
         val list: ReadingPosition?,
         val composer: Composer?,
-        val reading: ReadingPosition? = null
+        val reading: ReadingPosition? = null,
+        val search: DeviceSearchState? = null
     )
+    private var deviceState: DeviceSearchState? = null
+    private var devicePanel: DeviceSearchPanel? = null
     private var listPosition: ReadingPosition? = null
     private fun captureList() {
         if (currentBot != null && currentChat == null) {
@@ -227,6 +230,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             it.revision == restoreBot?.optString("credential_revision")
         }
         listPosition = retained?.list
+        deviceState = retained?.search?.takeIf { restoreBot != null && it.belongsTo(restoreBot) }
         if (restoreBot != null && restoreChat != null) {
             val previous = retained?.composer
             if (previous?.revision == restoreBot.optString("credential_revision") && previous.chatId == restoreChat.optLong("id")) {
@@ -240,6 +244,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             showChat(restoreBot, restoreChat, threadId = savedInstanceState?.getLong("active_thread") ?: 0,
                 fromSearch = search, resumeAt = retained?.reading?.takeIf { previous === draft })
         }
+        else if (restoreBot != null && deviceState != null) openDeviceSearch(restoreBot)
         else if (restoreBot != null) showChats(restoreBot) else showBots()
         if (savedInstanceState?.getBoolean("wallpaper_gallery_open") == true) pendingWallpaper = activeWallpaperChat()
         pendingUpload = savedInstanceState?.getBundle("upload")
@@ -249,9 +254,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     override fun onRetainNonConfigurationInstance(): Any? {
         val bot = currentBot ?: return null
         captureList()
+        devicePanel?.capture()
         val active = draft.takeIf { currentChat != null }
         return RetainedScreen(bot.getString("credential_revision"), listPosition, active,
-            if (active != null) root?.let(::readingPosition) else null)
+            if (active != null) root?.let(::readingPosition) else null, deviceState)
     }
 
     @Suppress("DEPRECATION")
@@ -261,7 +267,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         when {
             chatSearch != null -> chatSearch?.close()
             bot == null -> super.onBackPressed()
-            currentChat != null -> showChats(bot)
+            devicePanel != null -> showChats(bot)
+            currentChat != null -> backFromChat(bot)
             else -> showBots()
         }
     }
@@ -281,6 +288,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     override fun onDestroy() {
+        devicePanel?.dispose()
+        devicePanel = null
         chatSearch?.dispose()
         chatSearch = null
         if (app.listener === this) app.listener = null
@@ -331,7 +340,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private val refresh = Runnable {
         val bot = currentBot ?: return@Runnable
         val chat = currentChat
-        if (chat == null) showChats(bot) else showChat(bot, chat, keepScroll = true)
+        if (chat == null) devicePanel?.refresh() ?: showChats(bot)
+        else showChat(bot, chat, keepScroll = true)
     }
 
     override fun onChanged(botId: Long, chatId: Long, roleChanged: Boolean) {
@@ -409,6 +419,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun screen(title: String, back: (() -> Unit)? = null, actions: List<Pair<String, () -> Unit>> = emptyList(),
                        isChat: Boolean = false, subtitle: String? = null, avatarId: Long? = null,
                        onIdentity: (() -> Unit)? = null): LinearLayout {
+        devicePanel?.dispose()
+        devicePanel = null
         chatSearch?.dispose()
         chatSearch = null
         connectionLabels.clear()
@@ -689,6 +701,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     // ---------- bots screen ----------
     private fun showBots() {
+        deviceState = null
         listPosition = null
         currentBot = null; currentChat = null; activeComposer = null; localSearchView = null
         draft = Composer("", 0); activeInput = null
@@ -736,6 +749,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     // ---------- chats screen ----------
     private fun showChats(bot: JSONObject) {
+        deviceState = null
         // During recreation currentBot is not attached yet. onCreate already checked the revision.
         if (currentBot != null && currentBot?.optString("credential_revision") != bot.optString("credential_revision")) {
             listPosition = null
@@ -765,7 +779,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             gravity = Gravity.CENTER_VERTICAL or Gravity.START
             leading(R.drawable.tg_outline_header_search, MUTED, 22)
             setPaddingRelative(dp(14), dp(6), dp(14), dp(6))
-            setOnClickListener { searchDialog(bot) }
+            setOnClickListener { openDeviceSearch(bot) }
         }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(12), dp(2), dp(12), dp(8)) })
         val chats = store.chats(bot.optLong("id"))
         if (chats.isEmpty()) content.addView(emptyState(R.drawable.tg_settings_chat, "אין צ׳אטים עדיין",
@@ -786,29 +800,221 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
-    private fun searchDialog(bot: JSONObject) {
-        val input = input("שם צ׳אט, טקסט או כיתוב").apply {
-            leading(R.drawable.tg_outline_header_search, MUTED, 22)
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            textDirection = View.TEXT_DIRECTION_FIRST_STRONG_RTL
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+    private fun backFromChat(bot: JSONObject) {
+        if (!store.isCurrent(bot)) showBots()
+        else if (deviceState?.belongsTo(bot) == true) openDeviceSearch(bot)
+        else showChats(bot)
+    }
+
+    private fun openDeviceSearch(bot: JSONObject) {
+        if (!store.isCurrent(bot)) { showBots(); return }
+        val previous = deviceState?.takeIf { it.belongsTo(bot) }
+        captureList()
+        root = null
+        connectionLabels.clear()
+        currentBot = bot
+        currentChat = null
+        activeComposer = null
+        activeInput = null
+        localSearchView = null
+        draft = Composer("", 0)
+        val state = previous ?: DeviceSearchState(bot.getLong("id"), bot.getString("credential_revision"))
+        deviceState = state
+        val panel = DeviceSearchPanel(bot, state)
+        devicePanel = panel
+        panel.open(previous == null)
+    }
+
+    // Adapted from Telegram Android DialogsActivity search expansion, text changes and
+    // selection (GPLv2 or later, Nikolai Kudashov and contributors). See docs/telegram.
+    private inner class DeviceSearchPanel(val bot: JSONObject, val state: DeviceSearchState) {
+        private val keyboard = getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        private var pending: java.util.concurrent.Future<*>? = null
+        private var generation = 0
+        private var hits = emptyList<LocalHit>()
+        private val performSearch = Runnable { search() }
+        private val query = input("שם צ׳אט, טקסט או כיתוב").apply {
+            setSingleLine(true)
+            isSaveEnabled = false
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH or
+                android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            contentDescription = "חיפוש במכשיר"
+            background = bg(BG, 24)
+            setPaddingRelative(dp(14), dp(8), dp(14), dp(8))
+            setText(state.query)
+            setSelection(state.cursor.coerceIn(0, length()))
         }
-        val note = tv("החיפוש נעשה במכשיר בלבד, בצ׳אטים שברשימה ובהודעות השמורות של הבוט הזה. עד 100 תוצאות.", 14f, MUTED)
-        dialog("חיפוש מקומי", form(note, input), "חיפוש") {
-            val query = input.text.toString()
-            if (searchKey(query).isEmpty()) throw ApiException("יש להזין טקסט לחיפוש")
-            bgTask {
-                val hits = store.search(bot, query)
-                post {
-                    if (currentBot !== bot || currentChat != null || !store.isCurrent(bot)) return@post
-                    if (hits.isEmpty()) toast("לא נמצאו תוצאות במכשיר")
-                    else menu("תוצאות במכשיר", hits.map { hit -> hit.label to {
-                        showChat(bot, hit.chat, threadId = hit.threadId, fromSearch = LocalSearchView(hit.messageId))
-                    } })
+        private val clear = iconButton("close", "ניקוי החיפוש", MUTED) {
+            query.text.clear()
+            query.requestFocus()
+            keyboard?.showSoftInput(query, 0)
+        }
+        private val status = tv("", 14f, MUTED).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPaddingRelative(dp(16), dp(8), dp(16), dp(8))
+        }
+        private val rows = object : BaseAdapter() {
+            override fun getCount() = hits.size
+            override fun getItem(position: Int) = hits[position].label
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+                (convertView as? SearchRow ?: SearchRow()).apply { bind(hits[position], state.selected) }
+        }
+        private val list = ListView(this@MainActivity).apply {
+            contentDescription = "תוצאות החיפוש במכשיר"
+            divider = android.graphics.drawable.ColorDrawable(LINE)
+            dividerHeight = 1
+            adapter = rows
+            isSaveEnabled = false
+            setOnItemClickListener { _, row, index, _ ->
+                val hit = hits.getOrNull(index) ?: return@setOnItemClickListener
+                if (devicePanel !== this@DeviceSearchPanel || hit.key != row?.tag) return@setOnItemClickListener
+                val chat = store.resolveHit(bot, hit.key, state.query)
+                if (chat == null) {
+                    toast("התוצאה כבר אינה זמינה במכשיר")
+                    refresh()
+                } else {
+                    capture()
+                    state.selected = hit.key
+                    showChat(bot, chat, threadId = hit.threadId, fromSearch = LocalSearchView(hit.messageId))
                 }
-                null
             }
+        }
+
+        fun open(initial: Boolean) {
+            val bar = LinearLayout(this@MainActivity).apply {
+                setBackgroundColor(BAR)
+                minimumHeight = dp(56)
+                gravity = Gravity.CENTER_VERTICAL
+                addView(iconButton("back", "סגירת החיפוש", INK) { showChats(bot) })
+                addView(query, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(clear)
+            }
+            setContentView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                textDirection = View.TEXT_DIRECTION_FIRST_STRONG_RTL
+                setBackgroundColor(SURFACE)
+                addView(bar)
+                addView(status, LinearLayout.LayoutParams(-1, -2))
+                addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+            })
+            query.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    if (devicePanel !== this@DeviceSearchPanel) return
+                    state.change(s.toString())
+                    hits = emptyList()
+                    rows.notifyDataSetChanged()
+                    refresh(debounce = true)
+                }
+            })
+            query.setOnEditorActionListener { _, action, _ ->
+                if (action != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) false else {
+                    keyboard?.hideSoftInputFromWindow(query.windowToken, 0)
+                    refresh()
+                    true
+                }
+            }
+            refresh()
+            if (initial) {
+                query.requestFocus()
+                query.post { if (devicePanel === this) keyboard?.showSoftInput(query, 0) }
+            }
+        }
+
+        fun capture() {
+            state.cursor = query.selectionStart.coerceAtLeast(0)
+            val first = list.getChildAt(0) ?: return
+            val key = first.tag as? ResultKey ?: return
+            if (hits.getOrNull(list.firstVisiblePosition)?.key != key) return
+            state.index = list.firstVisiblePosition
+            state.anchor = key
+            state.offset = first.top - list.paddingTop
+        }
+
+        fun refresh(debounce: Boolean = false) {
+            generation++
+            pending?.cancel(true)
+            ui.removeCallbacks(performSearch)
+            clear.visibility = if (state.query.isEmpty()) View.INVISIBLE else View.VISIBLE
+            if (searchKey(state.query).isEmpty()) {
+                status.text = "חיפוש מקומי בצ׳אטים שברשימה ובהודעות השמורות של ${bot.optString("name")}. עד 100 תוצאות."
+                return
+            }
+            if (hits.isEmpty()) status.text = "מחפש במכשיר…"
+            ui.postDelayed(performSearch, if (debounce) 180L else 0L)
+        }
+
+        private fun search() {
+            val request = generation
+            val text = state.query
+            pending = worker.submit {
+                val found = try { store.search(bot, text) } catch (_: Exception) { null }
+                if (Thread.currentThread().isInterrupted) return@submit
+                post {
+                    if (devicePanel !== this || request != generation) return@post
+                    if (!store.isCurrent(bot)) { showBots(); return@post }
+                    capture()
+                    hits = found.orEmpty()
+                    val start = state.restore(hits)
+                    rows.notifyDataSetChanged()
+                    status.text = when {
+                        found == null -> "החיפוש אינו זמין כרגע"
+                        hits.isEmpty() -> "לא נמצאו תוצאות במכשיר"
+                        hits.size == 100 -> "מוצגות 100 התוצאות הראשונות במכשיר"
+                        hits.size == 1 -> "תוצאה אחת במכשיר"
+                        else -> "${hits.size} תוצאות במכשיר"
+                    }
+                    if (hits.isNotEmpty()) list.setSelectionFromTop(start, state.offset)
+                }
+            }
+        }
+
+        fun dispose() {
+            ui.removeCallbacks(performSearch)
+            pending?.cancel(true)
+            worker.shutdownNow()
+            keyboard?.hideSoftInputFromWindow(query.windowToken, 0)
+        }
+    }
+
+    private inner class SearchRow : LinearLayout(this@MainActivity) {
+        private val badge = avatar("", 0)
+        private val name = tv("", 17f, INK, true)
+        private val preview = tv("", 15f, MUTED)
+
+        init {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(72)
+            setPaddingRelative(dp(11), dp(7), dp(12), dp(7))
+            addView(badge)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = VERTICAL
+                setPaddingRelative(dp(10), 0, 0, 0)
+                name.maxLines = 1
+                name.ellipsize = TextUtils.TruncateAt.END
+                preview.maxLines = 2
+                preview.ellipsize = TextUtils.TruncateAt.END
+                addView(name)
+                addView(preview)
+            }, LayoutParams(0, -2, 1f))
+        }
+
+        fun bind(hit: LocalHit, selected: ResultKey?) {
+            tag = hit.key
+            val chosen = hit.key == selected
+            isActivated = chosen
+            background = touch(if (chosen) color("#DCEFFF", "#27435B") else SURFACE, 0)
+            badge.text = initials(chatTitle(hit.chat))
+            badge.background = avatarGradient(hit.key.chatId)
+            name.text = hit.title
+            name.setTextColor(if (chosen) TEAL else INK)
+            preview.text = if (hit.messageId == null) "צ׳אט" else hit.preview
+            contentDescription = if (chosen) "התוצאה שנפתחה · ${hit.label}" else hit.label
         }
     }
 
@@ -1148,7 +1354,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             accessByChat.remove(accessKey(bot, chat))
         }
         currentBot = bot; currentChat = chat
-        val content = screen(chatTitle(chat), back = { showChats(bot) },
+        val content = screen(chatTitle(chat), back = { backFromChat(bot) },
             actions = listOf("חיפוש בשיחה" to {
                 if (currentBot === bot && currentChat === chat && chatSearch == null) {
                     root?.let { enterChatSearch(bot, chat, it) }
