@@ -293,8 +293,12 @@ class FeaturesTest {
 
     @Test @Config(qualifiers = "en-rUS-w360dp-h580dp")
     fun listKeepsVisibleChatOnReorderBackAndRecreation() = runScreen({ bot ->
-        for (id in 100..127) app.updates.rememberChat(bot,
-            JSONObject().put("id", id).put("first_name", "שיחה $id").put("type", "private"))
+        // rememberChat sorts by wall-clock seconds. Crossing a second can put
+        // row 112 at the end, where the requested scroll offset is impossible.
+        app.store.saveChats(bot.getLong("id"), (100..127).map { id ->
+            JSONObject().put("id", id).put("first_name", "שיחה $id").put("type", "private")
+                .put("last_seen", 1733400000L - id)
+        })
     }, { controller ->
         click("Fixture")
         fun layout() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
@@ -302,6 +306,7 @@ class FeaturesTest {
         fun row() = views().first { it.tag == 112L }
         layout()
         scroll().scrollTo(0, row().top + 8)
+        assertEquals(-8, row().top - scroll().scrollY)
         val bot = app.store.bots().single()
         val chats = app.store.chats(7)
         app.store.saveChats(7, listOf(chats.last()) + chats.dropLast(1))
@@ -580,6 +585,7 @@ class FeaturesTest {
         assertTrue(row(1).isActivated)
         assertEquals(before, app.accesses.get())
         control("סגירת החיפוש").performClick()
+        await { views().filterIsInstance<EditText>().any { it.isShown && it.isEnabled } }
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
         assertEquals(-5, row(8).top - scroll().scrollY)
         assertEquals(text, findField().text.toString())
