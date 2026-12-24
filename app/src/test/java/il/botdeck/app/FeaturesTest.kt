@@ -2080,7 +2080,7 @@ class FeaturesTest {
     })
 
     @Test @Config(qualifiers = "en-rUS-w320dp-h480dp-night")
-    fun interruptedUploadWarnsBeforeReadingAndRejectionDoesNotResolveIt() = runScreen({ bot ->
+    fun interruptedUploadWarnsBeforeReadingAndSurvivesLaterRejectionAndSuccess() = runScreen({ bot ->
         conversation(bot)
         val scope = SendScope(bot.getString("credential_revision"), 22, 0)
         RetryLedger(app, app::retryCipherForTest).use { old ->
@@ -2107,12 +2107,20 @@ class FeaturesTest {
         assertEquals(1, app.uploadWrites.get())
         assertTrue(app.store.retryLedger.uploadWarning(scope, UploadType.PHOTO))
         app.uploadFailure = null
-        choosePhoto()
+        choosePhoto("different-successful-file")
         assertEquals("שליחה נוספת", dialog().getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
         confirmPhoto()
         waitForCount("טלגרם אישרה את שליחת הקובץ")
         assertEquals(2, app.uploadWrites.get())
-        assertFalse(app.store.retryLedger.uploadWarning(scope, UploadType.PHOTO))
+        assertTrue(app.store.retryLedger.uploadWarning(scope, UploadType.PHOTO))
+        val unreadAfterSuccess = choosePhoto("another-selection")
+        assertTrue(mediaLabel("ייתכן שהעלאה קודמת")!!.text.contains("לא נבדק אם זה אותו קובץ"))
+        dialog().getButton(AlertDialog.BUTTON_NEUTRAL).performClick()
+        await { mediaLabel("הסרת אזהרה מקומית") != null }
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { !app.store.retryLedger.uploadWarning(scope, UploadType.PHOTO) }
+        assertEquals("another-selection".length, unreadAfterSuccess.available())
+        assertEquals(2, app.uploadWrites.get())
     })
 
     @Test fun draftReviewOnlyRemovesAfterConfirmationAndNeverSends() = runScreen(::conversation, {
