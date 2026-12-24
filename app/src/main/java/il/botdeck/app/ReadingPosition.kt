@@ -14,11 +14,10 @@ internal data class ReadingPosition(val id: Long?, val offset: Int, val fallback
     companion object {
         val BOTTOM = ReadingPosition(null, 0, Int.MAX_VALUE)
 
-        fun capture(content: LinearLayout, keepStart: Boolean = false): ReadingPosition? {
+        fun capture(content: LinearLayout): ReadingPosition? {
             val scroll = content.parent as? ScrollView ?: return null
             if (scroll.height <= 0) return null
             val y = scroll.scrollY
-            if (keepStart && y == 0) return ReadingPosition(null, 0, 0)
             for (index in 0 until content.childCount) {
                 val row = content.getChildAt(index)
                 if (row.top >= y + scroll.height) break

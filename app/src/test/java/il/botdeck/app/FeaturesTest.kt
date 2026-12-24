@@ -395,6 +395,37 @@ class FeaturesTest {
         assertEquals(0, app.sends.get())
     })
 
+    @Test fun removingADayRebindsTheNewGroupEdgeAndKeepsTopicsSeparate() = runScreen({ _ ->
+        app.store.saveChats(7, listOf(JSONObject("""{"id":-100,"type":"supergroup","is_forum":true,"title":"קבוצה"}""")))
+        app.store.saveMessages(7, -100, (1..40).map { id ->
+            JSONObject().put("id", id).put("from", "דנה").put("from_id", 5)
+                .put("date", 1733400000L + id + if (id >= 20) 86400L else 0L)
+                .put("thread", if (id == 35) 20 else 10).put("text", "שורה $id")
+        })
+    }, {
+        click("Fixture")
+        click("קבוצה")
+        fun cells() = views().filterIsInstance<ReplyCell>().associateBy { it.tag }
+        fun dates() = (views().filterIsInstance<ScrollView>().single().getChildAt(0) as ViewGroup)
+            .tree().filterIsInstance<TextView>().filter { it.parent !is ReplyCell }.map { it.text.toString() }.toList()
+        val original = cells()
+        val headers = dates()
+        assertEquals(2, headers.size)
+        assertNull(original[35L])
+        assertFalse(original.getValue(21L).tree().filterIsInstance<TextView>().any { it.text == "דנה" })
+        app.store.saveMessages(7, -100, app.store.messages(7, -100).drop(20))
+        activity.onChanged(7, -100, false)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        assertEquals(listOf(headers.last()), dates())
+        assertNotSame(original[21L], cells()[21L])
+        assertSame(original[22L], cells()[22L])
+        assertTrue(cells().getValue(21L).tree().filterIsInstance<TextView>().any { it.text == "דנה" })
+        click("בחירת נושא")
+        choose("נושא ‎#20")
+        assertEquals(setOf<Any?>(35L), cells().keys)
+        assertEquals(0, app.sends.get())
+    })
+
     @Test fun listRefreshOpensTheNewLastTopicAfterRemovingThePreviousPreview() = runScreen({ bot ->
         for (topic in listOf(10, 20)) app.updates.saveMessage(bot, JSONObject("""
             {"message_id":$topic,"message_thread_id":$topic,"is_topic_message":true,"text":"תוכן $topic",

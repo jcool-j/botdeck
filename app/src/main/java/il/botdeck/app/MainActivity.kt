@@ -837,7 +837,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     // Telegram DialogsActivity: preserve the visible dialog and its relative top (docs/telegram).
     private inner class DialogAdapter(private val bot: JSONObject) : BaseAdapter() {
         private val botId = bot.getLong("id")
-        private var chats = store.chats(botId)
+        // Legacy or malformed records must not create duplicate stable IDs.
+        private fun readDialogs() = store.chats(botId).filter { it.optLong("id") != 0L }.distinctBy { it.optLong("id") }
+        private var chats = readDialogs()
+        private var scrolling = false
+        private var pendingRefresh = false
         private val previews = android.util.LruCache<Long, Store.ChatPreview>(64)
         val list = ListView(this@MainActivity).apply {
             divider = null
@@ -846,6 +850,13 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             clipToPadding = false
             isSaveEnabled = false
             itemsCanFocus = true
+            setOnScrollListener(object : AbsListView.OnScrollListener {
+                override fun onScroll(view: AbsListView, first: Int, visible: Int, total: Int) = Unit
+                override fun onScrollStateChanged(view: AbsListView, scrollState: Int) {
+                    scrolling = scrollState != AbsListView.OnScrollListener.SCROLL_STATE_IDLE
+                    if (!scrolling && pendingRefresh && dialogs === this@DialogAdapter) refresh()
+                }
+            })
             // In keyboard mode ListView skips disabled headers when restoring position zero.
             setOnItemClickListener { _, row, index, _ ->
                 if (dialogs !== this@DialogAdapter) return@setOnItemClickListener
@@ -884,7 +895,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
         fun refresh() {
             if (!store.isCurrent(bot)) { showBots(); return }
-            val updated = store.chats(botId)
+            // Calling setSelectionFromTop mid-fling would stop the user's scroll.
+            pendingRefresh = scrolling
+            if (pendingRefresh) return
+            val updated = readDialogs()
             if (updated.isEmpty() != chats.isEmpty()) { showChats(bot); return }
             captureList()
             chats = updated
