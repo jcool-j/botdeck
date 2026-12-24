@@ -44,6 +44,8 @@ class FeaturesTest {
         } finally {
             app.store.removeBot(7)
             app.releaseSend.countDown()
+            app.releaseAccess.countDown()
+            app.releaseUpload.countDown()
             app.releasePoll.countDown()
             controller.pause().stop().destroy()
         }
@@ -963,6 +965,143 @@ class FeaturesTest {
         assertEquals("אותו טקסט", findField().text.toString())
         assertEquals(3, findField().selectionStart)
         assertEquals(1, app.sends.get())
+    })
+
+    private val attachLabel = "צרף או בחר אפשרות שליחה"
+
+    private fun choosePhoto(payload: String = "pixels") {
+        control(attachLabel).performClick()
+        await { dialog()?.isShowing == true }
+        choose("תמונה")
+        val picker = shadowOf(activity).nextStartedActivityForResult
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, picker.intent.action)
+        val uri = android.net.Uri.parse("content://il.botdeck.fixture/photo")
+        shadowOf(app.contentResolver).registerInputStream(uri, payload.byteInputStream())
+        val callback = MainActivity::class.java.getDeclaredMethod("onActivityResult",
+            Integer.TYPE, Integer.TYPE, Intent::class.java).apply { isAccessible = true }
+        val before = app.uploads.size
+        repeat(2) { callback.invoke(activity, picker.requestCode, android.app.Activity.RESULT_OK, Intent().setData(uri)) }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(dialog().isShowing)
+        assertEquals(before, app.uploads.size)
+    }
+
+    private fun confirmPhoto() {
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test @Config(qualifiers = "en-rUS-w320dp-h480dp-night")
+    fun photoConfirmationAndPendingUploadSurviveRotationWithoutResending() = runScreen(::conversation, { controller ->
+        openConversation()
+        typeQuery("טיוטה פרטית")
+        drag(label("הודעה 2 לדוגמה").parent as ReplyCell, 70, 0)
+        await { views().any { it.contentDescription == "בטל תשובה או עריכה" } }
+        choosePhoto()
+        controller.recreate()
+        activity = controller.get()
+        assertTrue(dialog().isShowing)
+        assertEquals(View.LAYOUT_DIRECTION_RTL, dialog().window!!.decorView.layoutDirection)
+        assertEquals("שליחה", dialog().getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
+        assertTrue(app.uploads.isEmpty())
+        app.holdUpload = true
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).apply { performClick(); performClick() }
+        waitForCount("ממתין לאישור הקובץ מטלגרם…")
+        waitForCount("נקראו מהקובץ 6 בתים")
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, label("ממתין לאישור הקובץ").accessibilityLiveRegion)
+        controller.recreate()
+        activity = controller.get()
+        await { views().filterIsInstance<EditText>().any { it.isShown && it.isEnabled } }
+        waitForCount("ממתין לאישור הקובץ מטלגרם…")
+        assertFalse(control(attachLabel).isEnabled)
+        assertFalse(control("שלח").isEnabled)
+        control("שלח").performClick()
+        assertEquals("טיוטה פרטית", findField().text.toString())
+        typeQuery("טיוטה חדשה")
+        app.releaseUpload.countDown()
+        waitForCount("טלגרם אישרה את שליחת הקובץ")
+        assertEquals("טיוטה חדשה", findField().text.toString())
+        assertTrue(control(attachLabel).isEnabled)
+        assertFalse(views().any { it.contentDescription == "בטל תשובה או עריכה" })
+        assertEquals(0, app.sends.get())
+        val body = app.uploads.single()
+        assertTrue(body.contains("reply_parameters") && body.contains("\"message_id\":2"))
+        assertFalse(body.contains("טיוטה"))
+    })
+
+    @Test fun confirmationAndPreflightCanBothBeCancelledBeforeWriting() = runScreen(::conversation, {
+        openConversation()
+        choosePhoto()
+        dialog().getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(app.uploads.isEmpty())
+        choosePhoto()
+        app.holdAccess = true
+        confirmPhoto()
+        await { app.accessStarted.count == 0L }
+        waitForCount("מכין את הקובץ לשליחה…")
+        control("ביטול שליחת הקובץ").performClick()
+        waitForCount("שליחת הקובץ בוטלה")
+        app.releaseAccess.countDown()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
+        assertTrue(control(attachLabel).isEnabled)
+        assertTrue(app.uploads.isEmpty())
+    })
+
+    @Test fun offlineEmptyAndRejectedFilesNeverReportSuccessfulDelivery() = runScreen(::conversation, {
+        openConversation()
+        choosePhoto("")
+        confirmPhoto()
+        waitForCount("הקובץ לא נשלח. הקובץ ריק")
+        choosePhoto()
+        app.offline = true
+        confirmPhoto()
+        await { views().filterIsInstance<TextView>().any { it.text.startsWith("הקובץ לא נשלח. החיבור נקטע") } }
+        assertTrue(app.uploads.isEmpty())
+        app.offline = false
+        choosePhoto()
+        app.uploadFailure = """{"ok":false,"error_code":403,"description":"private"}"""
+        confirmPhoto()
+        waitForCount("הקובץ נדחה. אין לבוט הרשאה לבצע את הפעולה")
+        assertEquals(1, app.uploads.size)
+        assertFalse(views().filterIsInstance<TextView>().any { it.text.contains("private") })
+    })
+
+    @Test fun unknownFileResultRequiresExplicitSecondConfirmation() = runScreen(::conversation, {
+        openConversation()
+        app.uploadFailure = "disconnect"
+        choosePhoto()
+        confirmPhoto()
+        waitForCount("אין אישור מטלגרם. ייתכן שהקובץ נשלח. בדקו לפני ניסיון חוזר.")
+        control("הסתרת מצב השליחה").performClick()
+        app.uploadFailure = null
+        choosePhoto()
+        assertEquals("שליחה נוספת", dialog().getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
+        assertEquals(1, app.uploads.size)
+        confirmPhoto()
+        waitForCount("טלגרם אישרה את שליחת הקובץ")
+        assertEquals(2, app.uploads.size)
+    })
+
+    @Test fun fileResultStaysInOriginalTopicWhenNavigatingAway() = runScreen(::mentionForum, {
+        openMentionForum()
+        app.holdUpload = true
+        app.uploadFailure = "disconnect"
+        choosePhoto()
+        confirmPhoto()
+        waitForCount("ממתין לאישור הקובץ מטלגרם…")
+        assertTrue(app.uploads.single().contains("name=\"message_thread_id\"\r\n\r\n20\r\n"))
+        click("בחירת נושא")
+        choose("נושא ‎#10")
+        assertTrue(control(attachLabel).isEnabled)
+        app.releaseUpload.countDown()
+        val scope = Composer(app.store.bots().single().getString("credential_revision"), -100, 20)
+        await { app.pendingSend(scope) == null }
+        assertFalse(views().filterIsInstance<TextView>().any { it.text.startsWith("אין אישור מטלגרם") })
+        click("בחירת נושא")
+        choose("נושא ‎#20")
+        waitForCount("אין אישור מטלגרם. ייתכן שהקובץ נשלח. בדקו לפני ניסיון חוזר.")
+        assertEquals(1, app.uploads.size)
     })
 
     private fun control(label: String) = views().first { it.isShown && it.contentDescription == label }

@@ -68,7 +68,7 @@ internal class TelegramApi(
         (call(method, params) as? Boolean)?.takeIf { it } ?: throw ApiException("טלגרם לא אישרה את הפעולה")
 
     fun upload(method: String, field: String, fileName: String, mime: String, data: InputStream,
-               extra: JSONObject = JSONObject()): JSONObject {
+               extra: JSONObject = JSONObject(), progress: (Int, Boolean) -> Unit = { _, _ -> }): JSONObject {
         val boundary = "----BotDeck${UUID.randomUUID()}"
         val name = fileName.substringAfterLast('/').substringAfterLast('\\')
             .filterNot { it.isISOControl() || it == '"' }.take(200).ifBlank { "file" }
@@ -78,6 +78,8 @@ internal class TelegramApi(
         return request(method, 120000) { conn ->
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             conn.setChunkedStreamingMode(32 * 1024)
+            var total = 0
+            var reported = 0
             conn.outputStream.buffered().use { out ->
                 fun write(s: String) = out.write(s.toByteArray())
                 extra.keys().forEach { key ->
@@ -85,17 +87,21 @@ internal class TelegramApi(
                 }
                 write("--$boundary\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"$name\"\r\nContent-Type: $type\r\n\r\n")
                 val buffer = ByteArray(32 * 1024)
-                var total = 0
                 while (true) {
                     val count = data.read(buffer)
                     if (count < 0) break
                     total += count
                     if (total > maxBytes) throw ApiException("הקובץ גדול מהמותר (${maxBytes / 1048576} מגה־בייט)")
                     out.write(buffer, 0, count)
+                    if (total - reported >= 512 * 1024) {
+                        reported = total
+                        progress(total, false)
+                    }
                 }
                 if (total == 0) throw ApiException("הקובץ ריק")
                 write("\r\n--$boundary--\r\n")
             }
+            progress(total, true)
         } as? JSONObject ?: invalid()
     }
 

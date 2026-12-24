@@ -36,10 +36,10 @@ internal open class BotDeckApp : Application() {
     }
 
     // Only accessed on the main thread, including after a rotation or reopening a topic.
-    private val pending = mutableMapOf<SendScope, TextAttempt>()
-    fun pendingText(owner: Composer) = pending[owner.scope]?.pending
+    private val pending = mutableMapOf<SendScope, SendAttempt>()
+    fun pendingSend(owner: Composer) = pending[owner.scope]
 
-    fun beginSend(attempt: TextAttempt): Boolean =
+    fun beginSend(attempt: SendAttempt): Boolean =
         pending.putIfAbsent(attempt.owner.scope, attempt) == null
 
     fun finishSend(attempt: TextAttempt, result: TextResult) {
@@ -47,6 +47,27 @@ internal open class BotDeckApp : Application() {
             val owner = attempt.owner
             if (!pending.remove(owner.scope, attempt)) return@post
             attempt.finish(result)
+            listener?.onSent(owner)
+        }
+    }
+
+    // Short-lived, bounded feedback for a topic reopened after completion. No file references.
+    private val unseen = linkedMapOf<SendScope, UploadResult>()
+    fun takeUploadResult(owner: Composer) = unseen.remove(owner.scope)
+
+    fun uploadChanged(attempt: UploadAttempt) {
+        ui.post {
+            if (pendingSend(attempt.owner) === attempt) listener?.onUploadProgress(attempt.owner.scope)
+        }
+    }
+
+    fun finishUpload(attempt: UploadAttempt, result: UploadResult) {
+        ui.post {
+            val owner = attempt.owner
+            if (!pending.remove(owner.scope, attempt)) return@post
+            if (result.accepted && owner.reply === attempt.reply) owner.reply = null
+            unseen[owner.scope] = result
+            if (unseen.size > 32) unseen.remove(unseen.keys.first())
             listener?.onSent(owner)
         }
     }
@@ -63,6 +84,7 @@ internal open class BotDeckApp : Application() {
     internal interface Listener {
         fun onConnection(revision: String, status: PollStatus)
         fun onSent(owner: Composer)
+        fun onUploadProgress(scope: SendScope)
         fun onChanged(botId: Long, chatId: Long, roleChanged: Boolean)
         fun onNotice(message: String)
     }

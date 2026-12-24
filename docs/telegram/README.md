@@ -112,6 +112,17 @@ close artwork. BotDeck's selection snapshots, scoped in-flight lock, Hebrew
 live region and handling of ambiguous Bot API writes are local implementations.
 No additional assets, account code, server drafts or delivery receipts were imported.
 
+## User-selected uploads (2026-12-24)
+
+The confirmation uses the existing BottomSheet layout adaptation, tg_msg_input_attach2
+and tg_ic_ab_close. See the cancel control dispatch in
+[ChatMessageCell](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/Cells/ChatMessageCell.java#L15192)
+and [ChatActivity](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java#L42419-L42423).
+BotDeck gates cancellation at the start of the multipart request. The Bot API
+has no equivalent to Telegram's account-side send queue. The byte counter
+measures local payload reads. The server acknowledgement is tracked separately.
+No new assets or account dependencies were imported.
+
 ## Offline previews
 
 These are Robolectric API 34 native renders of the activity content at 390 × 790 mdpi,

@@ -124,6 +124,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
     private var pendingUpload: Bundle? = null
+    private var fileConfirmation: AlertDialog? = null
     private val dark get() = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     private fun color(light: String, night: String) = Color.parseColor(if (dark) night else light)
     // Adapted from Telegram Android ThemeColors and darkblue.attheme. See docs/telegram.
@@ -295,6 +296,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     override fun onDestroy() {
+        fileConfirmation?.dismiss()
+        fileConfirmation = null
         devicePanel?.dispose()
         devicePanel = null
         chatSearch?.dispose()
@@ -1666,7 +1669,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         activeInput = textIn
         val mentions = mentionPanel(bot, chat, field, outer)
         val attach = iconButton("attach", "צרף או בחר אפשרות שליחה", INK, SURFACE) {
-            withAccess(bot, chat) { attachMenu(bot, chat, textIn, it) }
+            if (field === activeInput && app.pendingSend(field.owner) == null && pendingUpload == null) {
+                withAccess(bot, chat) {
+                    if (field === activeInput && app.pendingSend(field.owner) == null) attachMenu(bot, chat, textIn, it)
+                }
+            }
         }
         val send = iconButton(if (draft.edit == null) "send" else "save",
             if (draft.edit == null) "שלח" else "שמור עריכה", Color.WHITE, BLUE) { sendText(bot, chat, textIn) }
@@ -1683,25 +1690,45 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             field.owner.deliveryNotice = null
             field.renderDelivery?.invoke()
         }
+        val cancelUpload = iconButton("close", "ביטול שליחת הקובץ", MUTED) {
+            val attempt = app.pendingSend(field.owner) as? UploadAttempt
+            if (field === activeInput && attempt != null && attempt.cancel()) {
+                app.finishUpload(attempt, UploadResult("שליחת הקובץ בוטלה"))
+            }
+        }
+        val bytes = tv("", 13f, MUTED).apply { setPaddingRelative(dp(16), 0, dp(16), dp(6)) }
         val banner = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(SURFACE)
-            addView(status, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(status)
+                addView(bytes)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(dismiss)
+            addView(cancelUpload)
         }
         outer.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(banner)
             addView(bar)
         })
+        app.takeUploadResult(draft)?.let(draft::recordUpload)
         field.renderDelivery = {
-            val pending = app.pendingText(field.owner)
-            val message = pending ?: field.owner.deliveryNotice
+            val pending = app.pendingSend(field.owner)
+            val upload = pending as? UploadAttempt
+            val message = pending?.pending ?: field.owner.deliveryNotice
+            val count = upload?.bytesRead ?: 0
+            bytes.visibility = if (count > 0) View.VISIBLE else View.GONE
+            if (count > 0) bytes.text = "נקראו מהקובץ ${String.format(Locale.US, "%,d", count)} בתים"
+            cancelUpload.visibility = if (upload?.canCancel == true) View.VISIBLE else View.GONE
             send.isEnabled = pending == null
+            attach.isEnabled = pending == null
             send.alpha = if (pending == null) 1f else 0.45f
+            attach.alpha = send.alpha
             dismiss.visibility = if (pending == null) View.VISIBLE else View.GONE
             banner.visibility = if (message == null) View.GONE else View.VISIBLE
-            status.text = message.orEmpty()
+            if (status.text.toString() != message.orEmpty()) status.text = message.orEmpty()
         }
         field.renderDelivery?.invoke()
         var restored = false
@@ -1731,6 +1758,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         activeComposer?.invoke(accessByChat[key] ?: ChatAccess(ChatKind.UNKNOWN))
         if (draft.inChatSearch != null) enterChatSearch(bot, chat, content, restoring = true)
         else loadComposerAccess(bot, chat)
+        draft.chosenFile?.let { confirmFile(bot, chat, draft, it) }
     }
 
     private fun enterChatSearch(bot: JSONObject, chat: JSONObject, content: LinearLayout, restoring: Boolean = false) {
@@ -1974,7 +2002,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (text.isBlank() && extra == null) return
         val owner = draft
         if (textIn !== activeInput || textIn !is ComposerField || !textIn.isEnabled || chatSearch != null ||
-            owner !== textIn.owner || app.pendingText(owner) != null) return
+            owner !== textIn.owner || app.pendingSend(owner) != null) return
         val edit = owner.edit
         val submitted = SubmittedText(text, edit?.optLong("id"))
         if (!confirmed && owner.uncertain == submitted) {
@@ -2021,15 +2049,23 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
+    override fun onUploadProgress(scope: SendScope) {
+        if (!isFinishing && !isDestroyed && draft.scope == scope) (activeInput as? ComposerField)?.renderDelivery?.invoke()
+    }
+
     override fun onSent(owner: Composer) {
         if (draft.scope != owner.scope || isFinishing || isDestroyed) return
         val bot = currentBot ?: return
         val chat = currentChat ?: return
         val field = activeInput as? ComposerField ?: return
+        val upload = app.takeUploadResult(draft)
+        if (upload != null) draft.recordUpload(upload)
         if (draft !== owner) {
             // Returning to the same topic while a write is in flight creates a fresh draft.
-            draft.deliveryNotice = owner.deliveryNotice
-            owner.uncertain?.let { draft.uncertain = it }
+            if (upload == null) {
+                draft.deliveryNotice = owner.deliveryNotice
+                owner.uncertain?.let { draft.uncertain = it }
+            }
             field.renderDelivery?.invoke()
             return
         }
@@ -2048,12 +2084,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         fun add(kind: SendKind, label: String, run: () -> Unit) {
             if (access.canSend(kind)) items.add(label to run)
         }
-        add(SendKind.PHOTO, "תמונה") { pickFile("sendPhoto", "image/*") }
-        add(SendKind.DOCUMENT, "קובץ") { pickFile("sendDocument", "*/*") }
-        add(SendKind.VIDEO, "וידאו") { pickFile("sendVideo", "video/*") }
-        add(SendKind.AUDIO, "אודיו") { pickFile("sendAudio", "audio/*") }
-        add(SendKind.VOICE, "הודעה קולית") { pickFile("sendVoice", "audio/*") }
-        add(SendKind.OTHER, "הנפשה") { pickFile("sendAnimation", "image/gif") }
+        UploadType.entries.forEach { type ->
+            add(type.kind, type.title) {
+                if (textIn === activeInput) pickFile(type)
+            }
+        }
         add(SendKind.OTHER, "מדבקה לפי מזהה קובץ") { stickerDialog(bot, chat) }
         add(SendKind.POLL, "סקר") { pollDialog(bot, chat) }
         add(SendKind.OTHER, "קובייה / משחק") { diceMenu(bot, chat) }
@@ -2243,10 +2278,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         private const val GRADIENT_PRESETS = 9
     }
 
-    private fun pickFile(method: String, mime: String) {
+    private fun pickFile(upload: UploadType) {
         val target = activeWallpaperChat() ?: return
+        if (pendingUpload != null || draft.chosenFile != null || app.pendingSend(draft) != null) return
         pendingUpload = Bundle().apply {
-            putString("method", method)
+            putString("method", upload.method)
             putLong("bot", target.botId)
             putLong("chat", target.chatId)
             putLong("thread", draft.threadId)
@@ -2258,7 +2294,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         try {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                type = mime; addCategory(Intent.CATEGORY_OPENABLE)
+                type = upload.mime; addCategory(Intent.CATEGORY_OPENABLE)
             }, 42)
         } catch (_: android.content.ActivityNotFoundException) {
             pendingUpload = null
@@ -2295,7 +2331,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val uri = data?.data ?: return
         val bot = currentBot ?: return
         val chat = currentChat ?: return
-        if (uri.scheme != "content" || pending.getLong("bot") != bot.optLong("id") ||
+        if (uri.scheme != "content" || uri.authority == "$packageName.incoming" || !store.isCurrent(bot) ||
+            app.pendingSend(draft) != null || draft.chosenFile != null || pending.getLong("bot") != bot.optLong("id") ||
             pending.getLong("chat") != chat.optLong("id") || pending.getLong("thread") != draft.threadId ||
             pending.getString("revision") != bot.optString("credential_revision")) {
             toast("הקובץ לא נשלח. יש לבחור אותו שוב בצ'אט המתאים.")
@@ -2308,35 +2345,89 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             toast("הקובץ לא נשלח. יש לבחור שוב את הציטוט.")
             return
         }
-        val method = pending.getString("method") ?: return
-        val field = when (method) {
-            "sendPhoto" -> "photo"; "sendVideo" -> "video"; "sendAudio" -> "audio"
-            "sendVoice" -> "voice"; "sendAnimation" -> "animation"; else -> "document"
+        if (owner.edit != null || (owner.reply?.optLong("id") ?: 0L) != pending.getLong("reply")) {
+            toast("התגובה השתנתה. יש לבחור את הקובץ מחדש.")
+            return
         }
-        bgTask {
-            requireSend(bot, chat, when (method) {
-                "sendPhoto" -> SendKind.PHOTO; "sendVideo" -> SendKind.VIDEO; "sendAudio" -> SendKind.AUDIO
-                "sendVoice" -> SendKind.VOICE; "sendAnimation" -> SendKind.OTHER; else -> SendKind.DOCUMENT
-            })
-            var name = "file"
-            val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
-            contentResolver.query(uri, columns, null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (i >= 0) name = c.getString(i) ?: name
-                    val size = c.getColumnIndex(OpenableColumns.SIZE)
-                    if (size >= 0 && !c.isNull(size) && c.getLong(size) > uploadLimit(method))
-                        throw ApiException("הקובץ גדול מהמותר (${uploadLimit(method) / 1048576} מגה־בייט)")
+        val type = UploadType.entries.firstOrNull { it.method == pending.getString("method") } ?: return
+        val params = messageParameters(owner.chatId, pending.getBoolean("silent"), pending.getLong("reply"), selection)
+            .withThread(owner.threadId)
+        val file = ChosenFile(uri, type, reply, params)
+        owner.chosenFile = file
+        confirmFile(bot, chat, owner, file)
+    }
+
+    private fun confirmFile(bot: JSONObject, chat: JSONObject, owner: Composer, file: ChosenFile) {
+        fun discard() {
+            if (owner.chosenFile === file) owner.chosenFile = null
+        }
+        val target = buildString {
+            if (owner.uncertainUpload) append("ייתכן שהקובץ הקודם כבר נשלח. יש לבדוק לפני שליחה נוספת.\n\n")
+            append("בוט: ").append(bot.optString("name")).append("\nשיחה: ").append(chatTitle(chat))
+            if (chat.isForum()) append("\nנושא: ").append(if (owner.threadId > 0) owner.threadId.toString() else "כללי")
+            file.reply?.let { append("\nבתגובה להודעה ").append(it.optLong("id")) }
+            if (file.parameters.optBoolean("disable_notification")) append("\nשליחה שקטה")
+        }
+        val summary = tv(target, 16f, INK).apply { setPaddingRelative(dp(24), dp(6), dp(24), dp(12)) }
+        val title = menuTitle("שליחת ${file.type.title}").apply { leading(R.drawable.tg_msg_input_attach2) }
+        fileConfirmation?.dismiss()
+        fileConfirmation = AlertDialog.Builder(this).setCustomTitle(title).setView(ScrollView(this).apply { addView(summary) })
+            .setOnDismissListener { if (fileConfirmation === it) fileConfirmation = null }
+            .setNegativeButton("ביטול") { _, _ -> discard() }
+            .setOnCancelListener { discard() }
+            .setPositiveButton(if (owner.uncertainUpload) "שליחה נוספת" else "שליחה") { _, _ ->
+                if (owner.chosenFile !== file || isDestroyed || isFinishing || owner !== draft) return@setPositiveButton
+                discard()
+                if (owner.reply !== file.reply || owner.edit != null || !store.isCurrent(bot) ||
+                    owner.revision != bot.optString("credential_revision") || owner.chatId != chat.optLong("id")) {
+                    toast("היעד או התגובה השתנו. יש לבחור את הקובץ מחדש.")
+                    return@setPositiveButton
                 }
+                val attempt = UploadAttempt(owner, file.reply)
+                if (!app.beginSend(attempt)) return@setPositiveButton
+                onUploadProgress(owner.scope)
+                thread {
+                    val result = attempt.run(submit = {
+                        requireSend(bot, chat, file.type.kind)
+                        sendFile(bot, file, attempt)
+                    }, save = { updates.saveMessage(bot, it, outgoing = true, sentThread = owner.threadId) })
+                    app.finishUpload(attempt, result)
+                }
+            }.create().present(sheet = true)
+    }
+
+    private fun sendFile(bot: JSONObject, file: ChosenFile, attempt: UploadAttempt): JSONObject {
+        check(!attempt.cancelled)
+        val type = file.type
+        val uri = file.uri
+        var name = "file"
+        val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        contentResolver.query(uri, columns, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (i >= 0) name = c.getString(i) ?: name
+                val size = c.getColumnIndex(OpenableColumns.SIZE)
+                if (size >= 0 && !c.isNull(size) && c.getLong(size) > uploadLimit(type.method))
+                    throw ApiException("הקובץ גדול מהמותר (${uploadLimit(type.method) / 1048576} מגה־בייט)")
             }
-            val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-            val extra = messageParameters(chat.getLong("id"), pending.getBoolean("silent"), pending.getLong("reply"), selection).withThread(owner.threadId)
-            val res = contentResolver.openInputStream(uri)?.use {
-                api(bot).upload(method, field, name, mime, it, extra)
-            } ?: throw ApiException("לא ניתן לקרוא את הקובץ")
-            updates.saveMessage(bot, res, outgoing = true, sentThread = owner.threadId)
-            app.finishAttachment(owner, reply)
-            "נשלח ✅"
+        }
+        check(!attempt.cancelled)
+        val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+        val input = contentResolver.openInputStream(uri)?.buffered() ?: throw ApiException("לא ניתן לקרוא את הקובץ")
+        try {
+            input.mark(1)
+            if (input.read() == -1) throw ApiException("הקובץ ריק")
+            input.reset()
+            val client = api(bot)
+            check(attempt.startWriting())
+            app.uploadChanged(attempt)
+            return client.upload(type.method, type.field, name, mime, input, file.parameters) { count, complete ->
+                attempt.progress(count, complete)
+                app.uploadChanged(attempt)
+            }
+        } finally {
+            // A provider close failure cannot undo a Telegram acknowledgement.
+            try { input.close() } catch (_: Exception) { }
         }
     }
 

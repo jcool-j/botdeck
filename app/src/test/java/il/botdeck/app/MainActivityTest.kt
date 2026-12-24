@@ -40,6 +40,12 @@ internal class OfflineApp : BotDeckApp() {
     val downloads = AtomicInteger()
     val sentBodies = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
     val uploads = java.util.concurrent.CopyOnWriteArrayList<String>()
+    @Volatile var holdUpload = false
+    @Volatile var uploadFailure: String? = null
+    @Volatile var holdAccess = false
+    val accessStarted = CountDownLatch(1)
+    val releaseAccess = CountDownLatch(1)
+    val releaseUpload = CountDownLatch(1)
     val polls = AtomicInteger()
     val sends = AtomicInteger()
     @Volatile var offline = false
@@ -66,6 +72,10 @@ internal class OfflineApp : BotDeckApp() {
                 }
                 "getChat" -> {
                     accesses.incrementAndGet()
+                    if (holdAccess) {
+                        accessStarted.countDown()
+                        releaseAccess.await(10, TimeUnit.SECONDS)
+                    }
                     if (offline) throw java.io.IOException("private")
                     if (JSONObject(body.toString("UTF-8")).optLong("chat_id") == -100L)
                         """{"ok":true,"result":{"id":-100,"type":"supergroup","is_forum":true}}"""
@@ -84,8 +94,13 @@ internal class OfflineApp : BotDeckApp() {
                 }
                 "test.pdf" -> "abc"
                 "sendPhoto" -> {
-                    uploads.add(body.toString("UTF-8"))
-                    """{"ok":true,"result":{"message_id":6,"chat":{"id":22},"photo":[]}}"""
+                    val multipart = body.toString("UTF-8")
+                    uploads.add(multipart)
+                    if (holdUpload) releaseUpload.await(10, TimeUnit.SECONDS)
+                    if (uploadFailure == "disconnect") throw java.io.IOException("private")
+                    uploadFailure ?: if (multipart.contains("name=\"chat_id\"\r\n\r\n-100\r\n"))
+                        """{"ok":true,"result":{"message_id":56,"chat":{"id":-100,"type":"supergroup","is_forum":true},"photo":[]}}"""
+                    else """{"ok":true,"result":{"message_id":6,"chat":{"id":22},"photo":[]}}"""
                 }
                 "sendMessage", "editMessageText" -> {
                     val params = JSONObject(body.toString("UTF-8"))
@@ -190,7 +205,7 @@ class MainActivityTest {
                 JSONObject("""{"id":23,"type":"private","first_name":"Other"}""")))
         }
         addBot(7, "Fixture", "7:fixture")
-        if (scenario == "switch") addBot(8, "Second", "8:fixture")
+        if (scenario == "switch" || scenario == "inFlightSwitch") addBot(8, "Second", "8:fixture")
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         fun views() = controller.get().window.decorView.tree()
         fun row(label: String) {
@@ -230,14 +245,36 @@ class MainActivityTest {
             if (scenario == "cancel") callback.invoke(controller.get(), picker.requestCode, Activity.RESULT_CANCELED, null)
             callback.invoke(controller.get(), picker.requestCode, Activity.RESULT_OK, result)
             shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(app.uploads.isEmpty())
             if (scenario == "rotate") {
+                val confirm = ShadowAlertDialog.getLatestAlertDialog()
+                assertTrue(confirm.isShowing)
+                confirm.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
                 awaitUi { app.store.messages(7, 22).isNotEmpty() }
                 val multipart = app.uploads.single()
                 assertTrue(multipart.contains("name=\"chat_id\"\r\n\r\n22\r\n"))
                 assertTrue(multipart.contains("name=\"photo\""))
                 assertTrue(multipart.contains("fixture-pixels"))
+            } else if (scenario == "inFlightSwitch") {
+                val oldBot = app.store.bots().first { it.optLong("id") == 7L }
+                val original = Composer(oldBot.getString("credential_revision"), 22)
+                app.holdUpload = true
+                app.uploadFailure = "disconnect"
+                ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+                awaitUi { app.uploads.size == 1 }
+                back(); back(); row("Second"); row("Chat")
+                awaitUi { views().filterIsInstance<EditText>().single().isEnabled }
+                val field = views().filterIsInstance<EditText>().single()
+                field.setText("טיוטה של בוט אחר")
+                assertTrue(views().first { it.contentDescription == "צרף או בחר אפשרות שליחה" }.isEnabled)
+                app.releaseUpload.countDown()
+                awaitUi { app.pendingSend(original) == null }
+                assertEquals("טיוטה של בוט אחר", field.text.toString())
+                assertFalse(views().filterIsInstance<TextView>().any { it.text.contains("ייתכן שהקובץ") })
+                assertEquals(1, app.uploads.size)
             } else {
                 awaitUi { views().filterIsInstance<EditText>().single().isEnabled }
+                assertFalse(ShadowAlertDialog.getLatestAlertDialog()?.isShowing == true)
                 assertTrue(app.uploads.isEmpty())
                 assertTrue(app.store.messages(7, 22).isEmpty())
             }
@@ -246,6 +283,7 @@ class MainActivityTest {
         } finally {
             app.store.removeBot(7)
             app.store.removeBot(8)
+            app.releaseUpload.countDown()
             app.releasePoll.countDown()
             controller.pause().stop().destroy()
         }
@@ -253,6 +291,7 @@ class MainActivityTest {
 
     @Test fun rotatedPickerPreservesPhotoAndChat() = exercisePicker("rotate")
     @Test fun cancelledPickerRejectsLateResult() = exercisePicker("cancel")
+    @Test fun lateUploadDoesNotChangeAnotherBotWithSameChatId() = exercisePicker("inFlightSwitch")
     @Test fun pickerRejectsDifferentBotWithSameChatId() = exercisePicker("switch")
     @Test fun pickerRejectsDifferentChat() = exercisePicker("other")
     @Test fun pickerRejectsReplacedCredential() = exercisePicker("replace")

@@ -35,12 +35,12 @@ internal fun textResult(edit: Boolean, checkAccess: () -> TelegramApi, submit: (
 }
 
 // Main-thread snapshot. A new edit session or retyping identical words is a different draft.
-internal class TextAttempt(val owner: Composer, val submitted: SubmittedText) {
+internal class TextAttempt(override val owner: Composer, val submitted: SubmittedText) : SendAttempt {
     private val edit = owner.edit
     private val reply = owner.reply.takeIf { edit == null }
     private val position = owner.position
     private val version = position.version
-    val pending = if (edit == null) "ממתין לאישור השליחה…" else "ממתין לאישור העריכה…"
+    override val pending = if (edit == null) "ממתין לאישור השליחה…" else "ממתין לאישור העריכה…"
 
     fun finish(result: TextResult) {
         owner.deliveryNotice = result.notice
