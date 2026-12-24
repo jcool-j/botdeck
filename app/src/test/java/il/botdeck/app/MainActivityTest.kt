@@ -40,6 +40,7 @@ internal class OfflineApp : BotDeckApp() {
     val downloads = AtomicInteger()
     var moderation = false
     @Volatile var panelMember: JSONObject? = null
+    @Volatile var adminTarget: JSONObject? = null
     @Volatile var panelChat: JSONObject? = null
     @Volatile var restrictRight = true
     @Volatile var memberId = 42L
@@ -127,8 +128,17 @@ internal class OfflineApp : BotDeckApp() {
                         {"status":"administrator","is_anonymous":true,"user":{"id":81,"first_name":"מוסתר"}}]}"""
                 }
                 "getChatMember" -> if (panelMember != null) {
-                    check(JSONObject(body.toString("UTF-8")).getLong("user_id") == 7L)
-                    JSONObject().put("ok", true).put("result", panelMember).toString()
+                    val request = JSONObject(body.toString("UTF-8"))
+                    val result = when (request.getLong("user_id")) {
+                        7L -> panelMember
+                        42L -> {
+                            check(request.getLong("chat_id") == -100L)
+                            memberChecks.incrementAndGet()
+                            requireNotNull(adminTarget)
+                        }
+                        else -> error("Unexpected member")
+                    }
+                    JSONObject().put("ok", true).put("result", result).toString()
                 } else if (denyMembership) """{"ok":true,"result":{"status":"left","user":{"id":7,"is_bot":true}}}"""
                 else if (!moderation) {
                     val uid = JSONObject(body.toString("UTF-8")).getLong("user_id")
@@ -140,7 +150,7 @@ internal class OfflineApp : BotDeckApp() {
                     memberChecks.incrementAndGet()
                     """{"ok":true,"result":{"status":"$memberStatus","user":{"id":$memberId,"is_bot":false,"first_name":"דנה"}}}"""
                 }
-                "banChatMember", "unbanChatMember", "unpinAllChatMessages" -> {
+                "banChatMember", "unbanChatMember", "unpinAllChatMessages", "promoteChatMember" -> {
                     moderationWrites.add(target.path.substringAfterLast('/') to JSONObject(body.toString("UTF-8")))
                     """{"ok":true,"result":true}"""
                 }

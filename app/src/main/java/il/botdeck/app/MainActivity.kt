@@ -168,6 +168,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private var permissionSheet: AlertDialog? = null
     private var permissionTarget: Pair<Long, Long>? = null
     @Volatile private var banRequest: Any? = null
+    @Volatile private var adminRequest: Any? = null
     private var pendingUpload: Bundle? = null
     private var fileConfirmation: AlertDialog? = null
     private val dark get() = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
@@ -355,6 +356,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     override fun onPause() {
         banRequest = null
+        adminRequest = null
         mediaSession?.changed = null
         super.onPause()
     }
@@ -527,6 +529,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                        isChat: Boolean = false, subtitle: String? = null, avatarId: Long? = null,
                        onIdentity: (() -> Unit)? = null, dialogList: ListView? = null): LinearLayout {
         banRequest = null
+        adminRequest = null
         permissionSheet?.dismiss()
         closeMedia()
         devicePanel?.dispose()
@@ -1034,6 +1037,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     private fun openDeviceSearch(bot: JSONObject) {
         banRequest = null
+        adminRequest = null
         permissionSheet?.dismiss()
         closeMedia()
         if (!store.isCurrent(bot)) { showBots(); return }
@@ -2812,7 +2816,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
             if (chat.isForum()) rows.addView(tv("הרשאות הניהול חלות על כל הקבוצה, בכל הנושאים.", 14f, MUTED))
             if (access.role == BotRole.ADMIN && !access.directMessages) {
-                val rights = promotionRights(access.kind).filter { access.hasRight(it.first) }
+                val rights = (promotionRights(access.kind) + ("can_send_welcome_messages" to "ניהול הודעות קבלת פנים"))
+                    .filter { access.hasRight(it.first) }
                 rows.addView(tv("הרשאות ניהול שהתקבלו", 15f, TEAL, true))
                 rows.addView(tv(rights.joinToString(" · ") { it.second }.ifBlank { "לא דווחו הרשאות ניהול נתמכות" }, 15f))
             }
@@ -3029,34 +3034,125 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
-    private fun promotionRights(kind: ChatKind) = listOf(
-        "can_manage_chat" to "ניהול הצ'אט", "can_delete_messages" to "מחיקת הודעות",
-        "can_manage_video_chats" to "ניהול שיחות וידאו", "can_restrict_members" to "חסימה והגבלה",
-        "can_promote_members" to "קידום מנהלים", "can_change_info" to "שינוי מידע", "can_invite_users" to "הזמנת משתמשים",
-        "can_post_stories" to "פרסום סטוריז", "can_edit_stories" to "עריכת סטוריז", "can_delete_stories" to "מחיקת סטוריז"
-    ) + if (kind == ChatKind.CHANNEL) listOf("can_post_messages" to "פרסום בערוץ", "can_edit_messages" to "עריכה והצמדה",
-        "can_manage_direct_messages" to "ניהול הודעות ישירות") else listOf("can_pin_messages" to "הצמדת הודעות",
-        "can_manage_topics" to "ניהול נושאים", "can_manage_tags" to "ניהול תגיות")
+    private fun editAdministrator(bot: JSONObject, chat: JSONObject, userId: Long, kind: ChatKind, demote: Boolean) {
+        val botId = bot.getLong("id")
+        val chatId = chat.getLong("id")
+        val revision = bot.getString("credential_revision")
+        val request = Any()
+        adminRequest = request
+        fun checkContext() {
+            if (adminRequest !== request || !store.isCurrentCredential(botId, revision) ||
+                store.chats(botId).none { it.optLong("id") == chatId })
+                throw ApiException("ההקשר השתנה. יש לפתוח את הפעולה מחדש")
+        }
+        fun inspect(): AdminReview {
+            checkContext()
+            return reviewAdmin(api(bot), botId, chatId, userId, kind).also { checkContext() }
+        }
+        fun present(review: AdminReview, changed: Boolean) {
+            if (adminRequest !== request || !store.isCurrent(bot)) return
+            val warning = if (changed) "הפרטים השתנו. הפעולה בוטלה והנתונים רועננו. יש לבדוק מחדש.\n\n" else ""
+            val summary = warning + review.identities + "\n\nהרשאות קיימות\n" + review.existing
+            fun confirm(changes: Map<String, Boolean>) {
+                val description = if (demote) "\n\nכל הרשאות הניהול יוסרו." else {
+                    val added = review.labels(changes.filterValues { it }.keys)
+                    val removed = review.labels(changes.filterValues { !it }.keys)
+                    buildString {
+                        if (added.isNotEmpty()) append("\n\nהרשאות שיתווספו\n").append(added)
+                        if (removed.isNotEmpty()) append("\n\nהרשאות שיוסרו\n").append(removed)
+                        append("\n\nיתר ההרשאות ומצב האנונימיות יישמרו.")
+                    }
+                }
+                var confirmed = false
+                dialog(if (demote) "הסרה מניהול" else "אישור שינוי הרשאות",
+                    form(tv(summary + description, 16f, INK)), if (demote) "הסר מניהול" else "שמור שינויים",
+                    sensitive = true) {
+                    if (confirmed || adminRequest !== request) return@dialog
+                    confirmed = true
+                    bgTask {
+                        val fresh = inspect()
+                        if (fresh != review) {
+                            post { present(fresh, changed = true) }
+                            return@bgTask null
+                        }
+                        val data = if (demote) fresh.demotionPayload() else fresh.editPayload(changes)
+                        checkContext()
+                        api(bot).callBool("promoteChatMember", data)
+                        if (demote) "המנהל הוסר מניהול" else "הרשאות המנהל עודכנו"
+                    }
+                }
+            }
+            if (demote) {
+                confirm(emptyMap())
+                return
+            }
+            if (review.ungrantable.isNotEmpty()) {
+                val reason = "לבוט אין הרשאה לשמר את הזכויות הבאות ולכן העריכה חסומה"
+                AlertDialog.Builder(this).setCustomTitle(menuTitle("לא ניתן לערוך הרשאות"))
+                    .setMessage("$summary\n\n$reason\n" + review.labels(review.ungrantable))
+                    .setPositiveButton("סגור", null).create().present()
+                return
+            }
+            val list = form(tv(summary, 15f, INK),
+                tv("בחירת הרשאות", 17f, TEAL, true),
+                tv("אפשר לשנות רק זכויות שיש לבוט. ניהול הצ׳אט ואנונימיות נשמרים. הסרה מניהול היא פעולה נפרדת.", 14f, MUTED))
+            val boxes = review.fields.mapValues { (key, label) ->
+                CheckBox(this).apply {
+                    text = label
+                    textSize = 16f
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(48)
+                    isSaveEnabled = false
+                    isChecked = review.target.rights.getValue(key)
+                    isEnabled = review.changeable(key)
+                    setTextColor(if (isEnabled) INK else MUTED)
+                    buttonTintList = ColorStateList.valueOf(if (isEnabled) TEAL else MUTED)
+                    list.addView(this, LinearLayout.LayoutParams(-1, -2))
+                }
+            }
+            var reviewed = false
+            dialog("עריכת הרשאות מנהל", list, "בדיקת שינויים", sensitive = true) {
+                if (reviewed || adminRequest !== request) return@dialog
+                val changes = boxes.mapValues { it.value.isChecked }.filter { (key, value) ->
+                    review.target.rights[key] != value
+                }
+                review.editPayload(changes)
+                reviewed = true
+                confirm(changes)
+            }
+        }
+        bgTask {
+            val review = inspect()
+            post { present(review, changed = false) }
+            null
+        }
+    }
 
     private fun promoteDialog(bot: JSONObject, chat: JSONObject) {
         val uid = input("מזהה משתמש", type = InputType.TYPE_CLASS_NUMBER)
+        val owner = draft
+        fun active() = draft === owner && currentBot === bot && store.isCurrent(bot) && !isFinishing && !isDestroyed
         dialog("ניהול מנהל", form(uid), "המשך") {
-            val id = uid.text.toString().toLongOrNull()?.takeIf { it > 0 } ?: throw ApiException("נדרש מזהה משתמש חיובי")
+            if (!active()) return@dialog
+            val id = uid.text.toString().toLongOrNull()?.takeIf { it > 0 && it != bot.optLong("id") }
+                ?: throw ApiException("יש להזין מזהה משתמש אחר ותקין")
             val target = root
             bgTask {
                 val access = requireOp(bot, chat, ChatOp.PROMOTE)
                 fun params() = JSONObject().put("chat_id", chat.optLong("id")).put("user_id", id)
                 val member = api(bot).callObj("getChatMember", params())
                 val status = member.optString("status")
-                if (status == "creator" || status == "administrator" && !member.optBoolean("can_be_edited"))
+                if (!member.matchesAdminUser(id) || status == "creator" || status == "administrator" && member.opt("can_be_edited") != true)
                     throw ApiException("הבוט אינו יכול לערוך את ההרשאות של המשתמש הזה")
                 val all = promotionRights(access.kind)
-                fun save(selected: Set<String>): String {
+                fun promoteNew(selected: Set<String>): String {
+                    if (selected.isEmpty() || status !in setOf("member", "restricted")) throw ApiException("לא נבחרו הרשאות")
                     val fresh = requireOp(bot, chat, ChatOp.PROMOTE)
                     val activeRights = promotionRights(fresh.kind).map { it.first }.toSet()
                     if (!selected.all { it in activeRights && fresh.hasRight(it) }) throw ApiException("הרשאות הבוט השתנו")
                     val current = api(bot).callObj("getChatMember", params())
-                    if (current.optString("status") == "creator" || current.optString("status") == "administrator" && !current.optBoolean("can_be_edited"))
+                    if (!current.matchesAdminUser(id) || current.optString("status") == "creator" || current.optString("status") == "administrator")
                         throw ApiException("המשתמש אינו ניתן לעריכה")
                     if (current.optString("status") != status ||
                         status == "restricted" && !current.optBoolean("is_member"))
@@ -3068,9 +3164,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     return "נשמר"
                 }
                 post {
-                    if (root !== target) return@post
+                    if (root !== target || !active()) return@post
                     val items = mutableListOf<Pair<String, () -> Unit>>()
-                    // Do not silently replace an existing administrator's selected rights.
                     if (status == "member" || status == "restricted" && member.optBoolean("is_member")) {
                         val grantable = all.filter { access.hasRight(it.first) }
                         items.add("קדם עם הרשאות נבחרות" to {
@@ -3079,12 +3174,17 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                                 .setMultiChoiceItems(grantable.map { it.second }.toTypedArray(), checked) { _, i, isChecked -> checked[i] = isChecked }
                                 .setNegativeButton("ביטול", null).setPositiveButton("קדם") { _, _ ->
                                     val selected = grantable.filterIndexed { i, _ -> checked[i] }.map { it.first }.toSet()
-                                    if (selected.isNotEmpty()) bgTask { save(selected) } else toast("לא נבחרו הרשאות")
+                                    if (selected.isNotEmpty()) bgTask { promoteNew(selected) } else toast("לא נבחרו הרשאות")
                                 }.create().present()
                         })
                     }
                     if (status == "administrator") {
-                        items.add("הורד מניהול" to { menu("להסיר את הרשאות המנהל?", listOf("כן, הסר" to { bgTask { save(emptySet()) } })) })
+                        items.add("עריכת הרשאות מנהל" to {
+                            if (active()) editAdministrator(bot, chat, id, access.kind, demote = false)
+                        })
+                        items.add("הורד מניהול" to {
+                            if (active()) editAdministrator(bot, chat, id, access.kind, demote = true)
+                        })
                         if (access.kind == ChatKind.SUPERGROUP) items.add("כותרת מנהל מותאמת" to {
                             val title = input("כותרת")
                             dialog("כותרת מנהל", form(title)) {
@@ -3092,7 +3192,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                                 bgTask {
                                     requireOp(bot, chat, ChatOp.PROMOTE)
                                     val fresh = api(bot).callObj("getChatMember", params())
-                                    if (!fresh.optBoolean("can_be_edited")) throw ApiException("המנהל אינו ניתן לעריכה")
+                                    if (!fresh.matchesAdminUser(id) || fresh.opt("status") != "administrator" ||
+                                        fresh.opt("can_be_edited") != true) throw ApiException("המנהל אינו ניתן לעריכה")
                                     api(bot).callBool("setChatAdministratorCustomTitle", params().put("custom_title", value)); "נשמר"
                                 }
                             }

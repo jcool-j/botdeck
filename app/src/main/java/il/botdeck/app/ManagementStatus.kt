@@ -52,7 +52,7 @@ internal fun ChatAccess.managementRows(): List<ManagementRow> = buildList {
         unsupported = if (kind == ChatKind.GROUP) "זמין רק בקבוצת־על או בערוץ" else null)
     row("השתקה ואיפוס הגבלות", allows(ChatOp.RESTRICT), restrict,
         unsupported = if (kind != ChatKind.SUPERGROUP) "זמין רק בקבוצת־על" else null)
-    row("קידום והסרה מניהול", allows(ChatOp.PROMOTE), "נדרשת הרשאה למינוי מנהלים",
+    row("קידום, עריכת הרשאות והסרה מניהול", allows(ChatOp.PROMOTE), "נדרשת הרשאה למינוי מנהלים",
         "בכפוף למעמד המשתמש ולהרשאות הבוט",
         unsupported = if (kind == ChatKind.GROUP) "זמין רק בקבוצת־על או בערוץ" else null)
     row("עזיבת הצ׳אט", allows(ChatOp.LEAVE), "בעלים אינם יכולים לעזוב ישירות", adminOnly = false)

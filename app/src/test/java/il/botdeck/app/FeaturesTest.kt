@@ -823,7 +823,7 @@ class FeaturesTest {
         assertTrue(mediaLabel("בוט:")!!.text.contains("פורום"))
         assertNotNull(mediaLabel("הרשאות הניהול חלות על כל הקבוצה"))
         assertTrue(permissionLine("חסימת משתמש · זמין"))
-        assertTrue(permissionLine("קידום והסרה מניהול · חסום"))
+        assertTrue(permissionLine("קידום, עריכת הרשאות והסרה מניהול · חסום"))
         assertTrue(permissionLine("הצמדה והסרת הצמדות · חסום"))
         assertEquals(1, app.accesses.get())
         app.panelMember = selfMember("member")
@@ -879,7 +879,7 @@ class FeaturesTest {
             refresh.performClick()
             await { refresh.isEnabled }
             assertNotNull(mediaLabel("מצב הבוט · לא ידוע"))
-            assertFalse(permissionLine("קידום והסרה מניהול"))
+            assertFalse(permissionLine("קידום, עריכת הרשאות והסרה מניהול"))
         }
         app.panelMember = selfMember("creator")
         app.panelChat = JSONObject("""{"id":-101,"type":"supergroup","title":"אחר"}""")
@@ -925,6 +925,134 @@ class FeaturesTest {
         assertEquals("unbanChatMember", method)
         assertTrue(params.getBoolean("only_if_banned"))
         assertFalse(params.has("message_thread_id"))
+    })
+
+    private fun openAdmin(target: JSONObject = adminFixture(false), demote: Boolean = false) {
+        app.panelMember = adminFixture(true)
+        app.adminTarget = target
+        openManagementMenu()
+        choose("נהל הרשאות מנהל")
+        dialog().window!!.decorView.tree().filterIsInstance<EditText>().single().setText("42")
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { dialog()?.isShowing == true && dialog().listView != null }
+        choose(if (demote) "הורד מניהול" else "עריכת הרשאות מנהל")
+    }
+
+    private fun adminBox(label: String) = dialog().window!!.decorView.tree()
+        .filterIsInstance<android.widget.CheckBox>().single { it.text.toString() == label }
+
+    private fun prepareAdminConfirmation(): AlertDialog {
+        openAdmin()
+        await { mediaLabel("בחירת הרשאות") != null }
+        assertEquals(View.LAYOUT_DIRECTION_RTL, dialog().window!!.decorView.layoutDirection)
+        assertTrue(adminBox("ניהול אנונימי").isChecked)
+        assertFalse(adminBox("ניהול אנונימי").isEnabled)
+        assertTrue(adminBox("ניהול הודעות קבלת פנים").isChecked)
+        assertFalse(adminBox("מחיקת הודעות").isEnabled)
+        assertTrue(adminBox("הצמדת הודעות").isEnabled)
+        adminBox("הצמדת הודעות").performClick()
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { mediaLabel("אישור שינוי הרשאות") != null }
+        val description = mediaLabel("בוט:")!!.text.toString()
+        for (value in listOf("Fixture", "7", "פורום", "-100", "דנה", "42",
+                "הרשאות קיימות", "הרשאות שיתווספו\nהצמדת הודעות")) assertTrue(description.contains(value))
+        assertTrue(app.moderationWrites.isEmpty())
+        return dialog()
+    }
+
+    @Test @Config(qualifiers = "en-rUS-w320dp-h480dp-night")
+    fun pinChangePreservesWelcomeAndAnonymityAndRequiresOneExplicitApproval() = runScreen(::mentionForum, {
+        val confirm = prepareAdminConfirmation()
+        val checks = app.memberChecks.get()
+        confirm.getButton(AlertDialog.BUTTON_POSITIVE).apply { performClick(); performClick() }
+        await { app.moderationWrites.isNotEmpty() }
+        val (method, payload) = app.moderationWrites.single()
+        assertEquals(checks + 1, app.memberChecks.get())
+        assertEquals("promoteChatMember", method)
+        assertEquals(-100L, payload.getLong("chat_id"))
+        assertEquals(42L, payload.getLong("user_id"))
+        assertTrue(payload.getBoolean("can_pin_messages"))
+        assertTrue(payload.getBoolean("can_send_welcome_messages"))
+        assertTrue(payload.getBoolean("is_anonymous"))
+        assertTrue(payload.getBoolean("can_manage_chat"))
+        assertFalse(payload.getBoolean("can_promote_members"))
+        assertFalse(payload.has("message_thread_id"))
+    })
+
+    @Test fun targetRightsChangedDuringReviewRefreshesWithoutWriting() = runScreen(::mentionForum, {
+        val review = prepareAdminConfirmation()
+        app.adminTarget = adminFixture(false).put("can_send_welcome_messages", false)
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { mediaLabel("הפרטים השתנו") != null }
+        assertFalse(adminBox("ניהול הודעות קבלת פנים").isChecked)
+        assertFalse(adminBox("הצמדת הודעות").isChecked)
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun lostGrantRefreshesAndDisablesTheAffectedChoice() = runScreen(::mentionForum, {
+        val review = prepareAdminConfirmation()
+        app.panelMember = adminFixture(true).put("can_pin_messages", false)
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { mediaLabel("הפרטים השתנו") != null }
+        assertFalse(adminBox("הצמדת הודעות").isEnabled)
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun revokedPromotionRightStopsConfirmedEdit() = runScreen(::mentionForum, {
+        val review = prepareAdminConfirmation()
+        app.panelMember = adminFixture(true).put("can_promote_members", false)
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("אין עוד הרשאה") == true }
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun changedAdminIdentityStopsConfirmedEdit() = runScreen(::mentionForum, {
+        val review = prepareAdminConfirmation()
+        app.adminTarget = adminFixture(false).apply { getJSONObject("user").put("id", 43) }
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("לא ניתן לאמת") == true }
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun protectedAdminStopsConfirmedEdit() = runScreen(::mentionForum, {
+        val review = prepareAdminConfirmation()
+        app.adminTarget = adminFixture(false).put("can_be_edited", false)
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("אין הרשאה לערוך") == true }
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun missingExistingGrantBlocksEditingInsteadOfClearingRights() = runScreen(::mentionForum, {
+        openAdmin(adminFixture(false).put("can_delete_messages", true))
+        await { mediaLabel("לא ניתן לערוך הרשאות") != null }
+        assertTrue(mediaLabel("בוט:")!!.text.contains("העריכה חסומה"))
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun noChangesAndCancellingReviewNeverWrite() = runScreen(::mentionForum, {
+        openAdmin()
+        await { mediaLabel("בחירת הרשאות") != null }
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("לא נבחר שינוי") == true }
+        assertTrue(dialog().isShowing)
+        adminBox("ניהול הודעות קבלת פנים").performClick()
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { mediaLabel("אישור שינוי הרשאות") != null }
+        assertTrue(mediaLabel("בוט:")!!.text.contains("הרשאות שיוסרו\nניהול הודעות קבלת פנים"))
+        dialog().getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun demotionIsSeparateNamedAndRechecked() = runScreen(::mentionForum, {
+        openAdmin(demote = true)
+        await { mediaLabel("הסרה מניהול") != null }
+        assertTrue(mediaLabel("בוט:")!!.text.contains("כל הרשאות הניהול יוסרו"))
+        assertTrue(app.moderationWrites.isEmpty())
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { app.moderationWrites.isNotEmpty() }
+        val payload = app.moderationWrites.single().second
+        assertTrue(adminFields(ChatKind.SUPERGROUP).keys.all { !payload.getBoolean(it) })
     })
 
     private fun reviewMember(release: Boolean = false): AlertDialog {
