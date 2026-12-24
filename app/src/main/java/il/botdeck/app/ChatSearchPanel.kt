@@ -34,6 +34,7 @@ internal class ChatSearchPanel(
     private val older: View,
     private val newer: View,
     private val clear: View,
+    private val loadRow: (Long) -> View?,
     private val onClose: () -> Unit
 ) {
     companion object {
@@ -113,9 +114,8 @@ internal class ChatSearchPanel(
                     status.text = "החיפוש אינו זמין כרגע"
                     return@post
                 }
-                val displayed = (0 until content.childCount)
-                    .mapNotNull { content.getChildAt(it).tag as? Long }.toHashSet()
-                ids = matches.filter { it in displayed }
+                // Results cover the whole local topic, including rows not yet inflated.
+                ids = matches
                 select(0)
             }
         }
@@ -133,7 +133,14 @@ internal class ChatSearchPanel(
         val index = state.select(ids, delta)
         buttons(index)
         status.text = if (index < 0) "אין התאמות במכשיר" else "${index + 1} מתוך ${ids.size}"
-        val row = state.selectedId?.let { content.findViewWithTag<View>(it) } ?: return
+        val id = state.selectedId ?: return
+        val row = loadRow(id)
+        if (row == null) {
+            ids = ids.filterNot { it == id }
+            state.selectedId = null
+            select(0)
+            return
+        }
         val body = row.findViewWithTag<TextView>(BODY) ?: return
         selected = row
         previouslyActive = row.isActivated
@@ -150,8 +157,8 @@ internal class ChatSearchPanel(
             styled.setSpan(ForegroundColorSpan(Color.BLACK), range.first, range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         body.text = styled
-        scroll.post {
-            if (disposed || selected !== row) return@post
+        androidx.core.view.OneShotPreDrawListener.add(scroll) {
+            if (disposed || selected !== row) return@add
             val layout = body.layout
             val first = ranges.firstOrNull()?.first
             val y = if (first != null && layout != null && row.height > scroll.height) {
