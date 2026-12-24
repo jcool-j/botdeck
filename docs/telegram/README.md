@@ -68,6 +68,19 @@ BotDeck is independent. No Telegram logo, launcher, account or protocol code is 
   using [UTF-16 entity offsets](https://core.telegram.org/bots/api#messageentity).
   Draft links stay in memory. Sent messages store only link ranges and IDs for subsequent editing.
 
+## In-chat search (2026-12-24)
+
+* [ChatActivity.java](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java#L11192-L11226)
+  provides the layout pattern for the bottom search container. See also lines
+  4320 (header icon), 18292–18308 (replace page-down controls with up/down
+  navigation) and 28519–28533 (one-based count and empty state).
+* BotDeck adapts these controls in MainActivity.enterChatSearch and ChatSearchPanel,
+  reusing the vendored tg_outline_header_search, tg_ic_ab_close and the
+  TelegramBack drawable rotated for the two directions. Existing asset credits apply.
+  ChatSearch implements local matching and UTF-16 highlighting over stored messages
+  for one bot, chat and topic. No Telegram account search controller, server
+  history query or search analytics is included.
+
 ## Offline previews
 
 These are Robolectric API 34 native renders of the activity content at 390 × 790 mdpi,

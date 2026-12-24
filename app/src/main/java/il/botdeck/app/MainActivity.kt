@@ -474,6 +474,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (isChat) {
             val frame = FrameLayout(this)
             frame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+            val floating = FrameLayout(this).apply { tag = "chat_side_controls" }
+            frame.addView(floating, FrameLayout.LayoutParams(-1, -1))
             val owner = draft
             val returnButton = iconButton("return", "חזרה להודעה שממנה קפצתם", TEAL, SURFACE) {
                 if (root === content) owner.returnMessageId?.let { id ->
@@ -486,7 +488,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 elevation = dp(3).toFloat()
                 visibility = View.GONE
             }
-            frame.addView(returnButton, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
+            floating.addView(returnButton, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
                 marginEnd = dp(10); bottomMargin = dp(64)
             })
             val bottom = iconButton("back", "חזרה לתחתית השיחה", INK, SURFACE) {
@@ -498,7 +500,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 elevation = dp(3).toFloat()
                 visibility = View.GONE
             }
-            frame.addView(bottom, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
+            floating.addView(bottom, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
                 marginEnd = dp(10); bottomMargin = dp(10)
             })
             fun updateBottom() {
@@ -856,6 +858,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private fun restoreChatPosition(bot: JSONObject, chat: JSONObject) {
+        // A reply or edit on a search hit must reveal the composer at that hit.
+        draft.inChatSearch = null
         showChat(bot, chat, resumeAt = root?.let(::readingPosition))
     }
 
@@ -1255,7 +1259,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val frame = scroll.parent as FrameLayout
         val outer = frame.parent as LinearLayout
         val header = outer.getChildAt(0)
-        val hidden = (0 until outer.childCount).map { outer.getChildAt(it) }
+        val floating = frame.findViewWithTag<View>("chat_side_controls")
+        val hidden = ((0 until outer.childCount).map { outer.getChildAt(it) } + floating)
             .filter { it !== frame && it.visibility == View.VISIBLE }
         hidden.forEach { it.visibility = View.GONE }
         val title = if (chat.isForum()) "חיפוש בנושא הנוכחי" else "חיפוש בשיחה"

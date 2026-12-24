@@ -100,9 +100,11 @@ internal class ChatSearchPanel(
         val query = state.query
         pending = worker.submit {
             val matches = try {
-                val local = store.messages(botId, owner.chatId)
-                val found = chatMatches(local, owner.threadId, query)
-                if (store.isCurrentCredential(botId, owner.revision)) found else null
+                if (!store.isCurrentCredential(botId, owner.revision)) null else {
+                    val local = store.messages(botId, owner.chatId)
+                    val found = chatMatches(local, owner.threadId, query)
+                    if (store.isCurrentCredential(botId, owner.revision)) found else null
+                }
             } catch (_: Exception) { null }
             if (Thread.currentThread().isInterrupted) return@submit
             input.post {
@@ -111,7 +113,9 @@ internal class ChatSearchPanel(
                     status.text = "החיפוש אינו זמין כרגע"
                     return@post
                 }
-                ids = matches.filter { content.findViewWithTag<View>(it) != null }
+                val displayed = (0 until content.childCount)
+                    .mapNotNull { content.getChildAt(it).tag as? Long }.toHashSet()
+                ids = matches.filter { it in displayed }
                 select(0)
             }
         }

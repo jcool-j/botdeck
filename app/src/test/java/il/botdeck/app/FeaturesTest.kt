@@ -550,7 +550,7 @@ class FeaturesTest {
         val text = "טיוטה לפני חיפוש"
         findField().setText(text)
         fun scroll() = views().filterIsInstance<ScrollView>().single { it.isShown }
-        fun row(id: Int) = label("הודעה $id לדוגמה").parent as ReplyCell
+        fun row(id: Int) = views().filterIsInstance<ReplyCell>().single { it.tag == id.toLong() }
         scroll().scrollTo(0, row(8).top + 5)
         val before = app.accesses.get()
         control("חיפוש בשיחה").performClick()
@@ -584,6 +584,23 @@ class FeaturesTest {
         assertEquals(-5, row(8).top - scroll().scrollY)
         assertEquals(text, findField().text.toString())
         assertFalse(row(1).isActivated)
+        assertEquals(0, app.sends.get())
+    })
+
+    @Test fun replyingToSearchHitRevealsComposerAndKeepsDraft() = runScreen(::conversation, {
+        openConversation()
+        findField().setText("טיוטה")
+        control("חיפוש בשיחה").performClick()
+        findText("הודעה 8 לדוגמה")
+        waitForCount("1 מתוך 1")
+        val row = views().filterIsInstance<ReplyCell>().single { it.tag == 8L }
+        assertTrue(row.isActivated)
+        row.performLongClick()
+        await { dialog()?.isShowing == true }
+        choose("תגובה")
+        assertTrue(label("תגובה: הודעה 8").isShown)
+        assertTrue(control("חיפוש בשיחה").isShown)
+        assertEquals("טיוטה", findField().text.toString())
         assertEquals(0, app.sends.get())
     })
 
