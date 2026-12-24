@@ -1,7 +1,6 @@
 package il.botdeck.app
 
 import android.content.ContentValues
-import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONObject
@@ -19,11 +18,8 @@ internal class ScheduledText(
     val id: String, val bot: Long, val scope: SendScope, val due: Long, val text: String,
     val type: String, val forum: Boolean, val state: ScheduleState = ScheduleState.WAITING
 ) {
-    val route: String get() {
-        val address = "$bot:${scope.credential}:${scope.chat}:${scope.topic}"
-        return java.util.Base64.getEncoder().encodeToString(
-            MessageDigest.getInstance("SHA-256").digest(address.toByteArray()))
-    }
+    val route: String get() = scheduleRoute(scope.credential, scope.chat) + "/" +
+        tag("$bot:${scope.credential}:${scope.chat}:${scope.topic}")
 
     fun values(next: ScheduleState, cipher: (String) -> BotTokenCipher): ContentValues {
         val json = JSONObject().put("bot", bot).put("revision", scope.credential)
@@ -39,6 +35,13 @@ internal class ScheduledText(
         }
     }
 }
+
+// Opaque prefixes allow credential/chat cleanup without opening any other message.
+private fun tag(value: String) = java.util.Base64.getEncoder().encodeToString(
+    MessageDigest.getInstance("SHA-256").digest(value.toByteArray()))
+
+private fun scheduleRoute(revision: String, chat: Long?) =
+    tag(revision) + if (chat == null) "" else "/" + tag("$revision:$chat")
 
 internal interface ScheduleWake {
     fun register(job: Int, id: String, delay: Long): Boolean
@@ -137,8 +140,21 @@ internal class ScheduleQueue(
 
     fun dismiss(bot: Long, scope: SendScope, id: String): Boolean {
         val item = lookup(bot, scope) ?: return false
-        if (item.id != id || item.state == ScheduleState.WAITING) return false
+        if (item.id != id || item.state == ScheduleState.WAITING || id in active) return false
         return writableDatabase.delete("deliveries", "id=? AND state=?", arrayOf(id, item.state.name)) == 1
+    }
+
+    fun forget(revision: String, chat: Long? = null) {
+        if (!app.getDatabasePath("scheduled.db").exists()) return
+        val db = writableDatabase
+        val prefix = scheduleRoute(revision, chat) + "/"
+        val args = arrayOf(prefix.length.toString(), prefix)
+        val where = "substr(route, 1, ?) = ?"
+        val jobs = db.query("deliveries", arrayOf("job"), where, args, null, null, null).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getInt(0)) }
+        }
+        db.delete("deliveries", where, args)
+        jobs.forEach { runCatching { wake.cancel(it) } }
     }
 
     private fun transition(item: ScheduledText, next: ScheduleState, from: ScheduleState = ScheduleState.WAITING) =
@@ -149,7 +165,15 @@ internal class ScheduleQueue(
         check(it.getString("type") == item.type && it.isForum() == item.forum)
     }
 
+    // Do not allow a user to dismiss the crash fence while this process is awaiting a reply.
+    private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     fun deliver(id: String, stopped: () -> Boolean = { false }) {
+        if (!active.add(id)) return
+        try { execute(id, stopped) } finally { active.remove(id) }
+    }
+
+    private fun execute(id: String, stopped: () -> Boolean) {
         val item = read(readableDatabase, "id", id)?.second ?: return
         if (item.state != ScheduleState.WAITING || stopped()) return
         fun timely(): Boolean {

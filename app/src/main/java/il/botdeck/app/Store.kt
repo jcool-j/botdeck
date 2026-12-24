@@ -87,6 +87,9 @@ class Store internal constructor(
 
     @Synchronized fun bots(): MutableList<JSONObject> = readList("bots").onEach(::unlock)
 
+    @Synchronized fun credentialRevision(id: Long): String? =
+        readList("bots").firstOrNull { it.optLong("id") == id }?.optString("credential_revision")
+
     @Synchronized fun currentBot(id: Long, revision: String): JSONObject? =
         readList("bots").firstOrNull { revision.isNotBlank() && it.optLong("id") == id &&
             it.optString("credential_revision") == revision }?.also(::unlock)

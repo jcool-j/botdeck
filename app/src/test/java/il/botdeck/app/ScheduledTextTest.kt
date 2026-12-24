@@ -78,6 +78,21 @@ class ScheduledTextTest {
         assertTrue(queue.dismiss(7, scope, changed))
     }
 
+    @Test fun forgettingOneChatInvalidatesItsJobsWithoutRemovingOthers() {
+        val id = queue.schedule(7, scope, text, due)
+        val forum = scope.copy(chat = -100, topic = 9)
+        queue.schedule(7, forum, text, due)
+        queue.forget(scope.credential, 22)
+        assertNull(queue.lookup(7, scope))
+        assertEquals(text, queue.lookup(7, forum)!!.text)
+        assertEquals(1, jobs.allPendingJobs.size)
+        queue.forget(scope.credential)
+        assertNull(queue.lookup(7, forum))
+        time = due
+        queue.deliver(id)
+        assertEquals(0, app.textWrites.get())
+    }
+
     @Test fun registrationFailureRollsBackAnEdit() {
         val id = queue.schedule(7, scope, text, due)
         queue.close()

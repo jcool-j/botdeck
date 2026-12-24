@@ -1250,6 +1250,50 @@ class FeaturesTest {
         assertEquals(0, app.sends.get())
     })
 
+    @Test @Config(qualifiers = "en-rUS-w320dp-h480dp-night")
+    fun longPressSendRequiresExplicitConfirmationAndMenuAllowsEditingAndCancellingOffline() =
+        runScreen(::conversation, {
+            openConversation()
+            val scope = SendScope(app.store.bots().single().getString("credential_revision"), 22, 0)
+            fun current() = app.schedules.lookup(7, scope)
+            fun panel() = dialog().window!!.decorView.tree()
+            fun positive() = dialog().getButton(AlertDialog.BUTTON_POSITIVE)
+            fun openList() {
+                control("פעולות צ'אט").performClick()
+                await { dialog()?.isShowing == true && dialog().listView != null }
+                choose("הודעה מתוזמנת")
+                await { dialog()?.isShowing == true && panel().any { it is TextView && it.text == "ביטול תזמון" } }
+            }
+            typeQuery("מחר בבוקר")
+            assertTrue(control("שלח").performLongClick())
+            await { dialog()?.isShowing == true }
+            assertEquals(View.LAYOUT_DIRECTION_RTL, dialog().window!!.decorView.layoutDirection)
+            val fields = panel().filterIsInstance<EditText>().toList()
+            assertEquals("מחר בבוקר", fields.first().text.toString())
+            assertFalse(fields.first().isSaveEnabled)
+            fields[1].setText(ScheduleTime().display(System.currentTimeMillis() + 172800000L).take(10).replace("/", ""))
+            fields[2].setText("1030")
+            positive().performClick()
+            assertNull(current())
+            assertTrue(panel().any { it is TextView && it.text.contains("Fixture") && it.text.contains("שיחה") })
+            positive().apply { performClick(); performClick() }
+            await { current()?.state == ScheduleState.WAITING && views().filterIsInstance<EditText>().single().text.isEmpty() }
+            assertEquals("מחר בבוקר", current()!!.text)
+            typeQuery("טיוטה אחרת")
+            openList()
+            panel().first { it is TextView && it.text == "עריכת תזמון" }.performClick()
+            panel().filterIsInstance<EditText>().first().setText("מחר בבוקר אחרי עריכה")
+            positive().performClick()
+            positive().performClick()
+            await { current()?.text == "מחר בבוקר אחרי עריכה" }
+            app.offline = true
+            openList()
+            panel().first { it is TextView && it.text == "ביטול תזמון" }.performClick()
+            await { current()?.state == ScheduleState.CANCELLED }
+            assertEquals("טיוטה אחרת", views().filterIsInstance<EditText>().single().text.toString())
+            assertEquals(0, app.textWrites.get())
+        })
+
     @Test fun ambiguousWriteSurvivesRotationAndRequiresManualConfirmation() = runScreen(::conversation, { controller ->
         openConversation()
         app.sendFailure = "disconnect"

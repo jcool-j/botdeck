@@ -862,9 +862,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
             bgTask {
                 val me = app.client(token).callObj("getMe")
+                val previous = store.credentialRevision(me.getLong("id"))
                 val bot = try { store.saveBot(me, token) } catch (_: Exception) {
                     throw ApiException("המכשיר לא הצליח לשמור את הטוקן בצורה מוצפנת")
                 }
+                previous?.let { runCatching { app.schedules.forget(it) } }
                 updates.startPolling(bot)
                 post { if (currentChat == null) showBots() }
                 "הבוט @${me.optString("username")} חובר ✅"
@@ -1816,6 +1818,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         val send = iconButton(if (draft.edit == null) "send" else "save",
             if (draft.edit == null) "שלח" else "שמור עריכה", Color.WHITE, BLUE) { sendText(bot, chat, textIn) }
+        if (draft.edit == null) send.setOnLongClickListener {
+            if (field === activeInput) scheduledMessage(bot, chat)
+            true
+        }
         val notice = tv("", 14f, MUTED).apply { setPaddingRelative(dp(12), dp(12), dp(8), dp(12)) }
         val retry = btn("רענן", false) { loadComposerAccess(bot, chat, manual = true) }
         bar.addView(attach); bar.addView(textIn); bar.addView(send)
@@ -2134,6 +2140,119 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         return { allowed ->
             enabled = allowed
             if (allowed) field.cursorChanged?.invoke() else reset()
+        }
+    }
+
+    private fun scheduledMessage(bot: JSONObject, chat: JSONObject) {
+        val owner = draft
+        val botId = bot.getLong("id")
+        val scope = owner.scope
+        fun current() = currentBot === bot && currentChat === chat && owner === draft && chatSearch == null &&
+            scope.chat == chat.getLong("id") && scope.credential == bot.getString("credential_revision") &&
+            store.isCurrent(bot) && !isDestroyed && !isFinishing
+        if (!current()) return
+        val clock = ScheduleTime()
+        val target = buildString {
+            appendLine(managementIdentity("בוט", bot.optString("name"), botId))
+            append(managementIdentity("צ׳אט", chatTitle(chat), scope.chat))
+            if (chat.isForum()) {
+                val name = topicLabels(store.messages(botId, scope.chat))[scope.topic].orEmpty()
+                append("\n" + managementIdentity("נושא", name, scope.topic))
+            }
+        }
+        val note = "תזמון מקומי חד־פעמי. המכשיר צריך להיות דולק ומחובר לרשת. השעה אינה מובטחת. באיחור של יותר מחמש דקות ההודעה לא תישלח."
+        fun edit(old: ScheduledText?) {
+            if (!current()) return
+            val field = activeInput
+            val original = field?.text?.toString().orEmpty()
+            fun ready() = current() && (old != null || (field === activeInput && field?.isEnabled == true &&
+                field.text.toString() == original && owner.edit == null && owner.reply == null &&
+                owner.mentions.isEmpty() && owner.parseMode == null && !owner.silent &&
+                owner.chosenFile == null && app.pendingSend(owner) == null))
+            if (!ready()) {
+                toast("לתזמון חדש נדרשת אפשרות לשלוח טקסט רגיל, ללא תגובה, קובץ, תיוג לפי שם או שליחה שקטה")
+                return
+            }
+            fun privateField(label: String, value: String, numeric: Boolean) =
+                input(label, multi = !numeric, type = if (numeric) InputType.TYPE_CLASS_NUMBER else InputType.TYPE_CLASS_TEXT).apply {
+                    isSaveEnabled = false
+                    importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                    imeOptions = imeOptions or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                    setText(value)
+                }
+            val body = privateField("תוכן ההודעה", old?.text ?: original, false)
+            val parts = clock.display(old?.due ?: System.currentTimeMillis()).split(" ")
+            val day = privateField("תאריך", parts[0].replace("/", ""), true)
+            val hour = privateField("שעה", if (old == null) "" else parts[1].replace(":", ""), true)
+            val form = form(tv(target), body, tv("תאריך במכשיר · יום, חודש ושנה, למשל 31012030"), day,
+                tv("שעה ודקות · למשל 0930"), hour, tv(note, 14f, MUTED))
+            dialog(if (old == null) "תזמון הודעה" else "עריכת תזמון", form, "המשך לאישור", true) {
+                val text = body.text.toString()
+                if (text.isBlank() || text.length > 4096) throw ApiException("יש להזין טקסט באורך של עד 4,096 תווים")
+                val due = clock.parse(day.text.toString(), hour.text.toString())
+                    ?: throw ApiException("יש לבחור תאריך ושעה תקינים וחד־משמעיים")
+                if (due <= System.currentTimeMillis()) throw ApiException("יש לבחור שעה בעתיד")
+                if (!ready()) throw ApiException("השיחה או הטיוטה השתנו")
+                val retry = app.messageRetries.needsConfirmation(scope, SubmittedMessage(text, null, JSONObject()))
+                val warning = if (retry) "ייתכן שההודעה כבר נשלחה. תזמון נוסף עלול ליצור כפילות.\n" else ""
+                val summary = form(tv(target), tv("מועד השליחה במכשיר · ‎${clock.display(due)}", 16f, INK, true),
+                    tv(text), tv(warning + note, 14f, INK))
+                var confirmed = false
+                dialog("אישור תזמון", summary, if (retry) "תזמון למרות הסיכון לכפילות" else "אישור תזמון", true) confirm@{
+                    if (confirmed) return@confirm
+                    if (!ready()) throw ApiException("השיחה או הטיוטה השתנו")
+                    confirmed = true
+                    bgTask {
+                        try { app.schedules.schedule(botId, scope, text, due, old?.id) }
+                        catch (_: Exception) { throw ApiException("לא ניתן לשמור את התזמון. יש לבדוק את מצב ההודעה המתוזמנת") }
+                        post {
+                            if (ready() && old == null && original == text) field?.setText("")
+                            if (current()) toast("התזמון נשמר במכשיר. לניהול יש לפתוח את פעולות הצ׳אט")
+                        }
+                        null
+                    }
+                }
+            }
+        }
+        bgTask {
+            val item = app.schedules.lookup(botId, scope)
+            post {
+                if (!current()) return@post
+                if (item == null) { edit(null); return@post }
+                val title = when (item.state) {
+                    ScheduleState.WAITING -> "ממתינה לשליחה"
+                    ScheduleState.BLOCKED -> "לא נשלחה · לא ניתן לאמת את המועד, החיבור או ההרשאות"
+                    ScheduleState.MISSED -> "המועד עבר · לא נשלחה"
+                    ScheduleState.REJECTED -> "טלגרם דחתה את השליחה"
+                    ScheduleState.SENT -> "טלגרם אישרה את השליחה"
+                    ScheduleState.CANCELLED -> "התזמון בוטל"
+                    ScheduleState.UNCERTAIN -> "אין עדיין אישור · ייתכן שנשלחה. אין ניסיון חוזר אוטומטי"
+                }
+                val waiting = item.state == ScheduleState.WAITING
+                val info = form(tv(target), tv("‎${clock.display(item.due)} · $title", 16f, INK, true))
+                if (waiting) {
+                    info.addView(tv(item.text))
+                    info.addView(tv(note, 14f, MUTED))
+                }
+                val panel = AlertDialog.Builder(this).setCustomTitle(menuTitle("הודעה מתוזמנת"))
+                    .setView(ScrollView(this).apply { addView(info) }).setNegativeButton("סגור", null).create()
+                panel.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                if (waiting) info.addView(btn("עריכת תזמון", false) { panel.dismiss(); edit(item) })
+                info.addView(btn(if (waiting) "ביטול תזמון" else "הסרת התוצאה מהרשימה", false) {
+                    panel.dismiss()
+                    if (current()) bgTask {
+                        val done = if (waiting) app.schedules.cancel(botId, scope, item.id)
+                            else app.schedules.dismiss(botId, scope, item.id)
+                        when {
+                            !done -> "המצב השתנה. יש לפתוח שוב את ההודעה המתוזמנת"
+                            waiting -> "התזמון בוטל"
+                            else -> "התוצאה הוסרה מהמכשיר"
+                        }
+                    }
+                })
+                panel.present()
+            }
+            null
         }
     }
 
@@ -2842,6 +2961,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         fun params() = JSONObject().put("chat_id", cid)
         val items = mutableListOf<Pair<String, () -> Unit>>("מידע" to { chatInfo(bot, chat) })
         val owner = draft
+        if (owner.chatId == cid && currentChat === chat) items.add("הודעה מתוזמנת" to {
+            if (owner === draft) scheduledMessage(bot, chat)
+        })
         if (chat.optString("type") in setOf("group", "supergroup", "channel")) {
             items.add("הרשאות הבוט" to {
                 if (draft === owner && currentBot === bot && store.isCurrent(bot)) showPermissions(bot, chat, access)
@@ -2911,7 +3033,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         items.add("הסר מהרשימה (מקומי)" to {
             store.hideChat(bot, cid)
-            bgTask { wallpapers.setChat(wallpaperChat(bot, chat), null, null); null }
+            bgTask {
+                app.schedules.forget(bot.getString("credential_revision"), cid)
+                wallpapers.setChat(wallpaperChat(bot, chat), null, null)
+                null
+            }
             showChats(bot)
         })
         menu("פעולות צ'אט: ${chatTitle(chat)}", items)
@@ -3411,7 +3537,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             "מחק בוט מהאפליקציה" to {
                 menu("למחוק את הבוט, ההודעות והבקשות מהמכשיר?", listOf("כן, מחק מהמכשיר" to { bgTask {
                     val id = bot.getLong("id")
+                    if (!store.isCurrent(bot)) throw ApiException("הבוט השתנה")
                     store.removeBot(id)
+                    app.schedules.forget(bot.getString("credential_revision"))
                     post {
                         accessByChat.keys.removeAll { it.first == id }
                         if (currentBot == null || currentBot?.optLong("id") == id) showBots()
