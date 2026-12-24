@@ -83,12 +83,12 @@ internal class ScheduleQueue(
             value("job").toInt() to item
         }
 
-    private fun currentChat(bot: Long, scope: SendScope): JSONObject {
+    private fun currentChat(bot: Long, scope: SendScope, requireKnownTopic: Boolean = true): JSONObject {
         check(app.store.isCurrentCredential(bot, scope.credential))
         val chat = app.store.chats(bot).single { it.getLong("id") == scope.chat }
         check(!chat.optBoolean("bot_blocked") && scope.chat != 0L && scope.topic >= 0)
-        if (scope.topic > 0) check(chat.isForum() &&
-            app.store.messages(bot, scope.chat).any { it.optLong("thread") == scope.topic })
+        if (scope.topic > 0) check(chat.isForum() && (!requireKnownTopic ||
+            app.store.messages(bot, scope.chat).any { it.optLong("thread") == scope.topic }))
         return chat
     }
 
@@ -172,7 +172,10 @@ internal class ScheduleQueue(
         writableDatabase.update("deliveries", item.values(next, cipher),
             "id=? AND state=?", arrayOf(item.id, from.name)) == 1
 
-    private fun verify(item: ScheduledText) = currentChat(item.bot, item.scope).also {
+    // The encrypted scope was checked against a known local topic at confirmation.
+    // Local retention must not invalidate a still-valid Telegram topic. Always send
+    // the exact confirmed thread ID; Telegram can reject a deleted/closed topic.
+    private fun verify(item: ScheduledText) = currentChat(item.bot, item.scope, requireKnownTopic = false).also {
         check(it.getString("type") == item.type && it.isForum() == item.forum)
     }
 

@@ -125,6 +125,9 @@ class ScheduledTextTest {
     @Test fun forumDoesNotFallbackToGeneral() {
         val forum = scope.copy(chat = -100, topic = 9)
         val id = queue.schedule(7, forum, text, due)
+        // Retention can remove all locally visible messages before the confirmed due time.
+        app.store.saveMessages(7, -100, emptyList())
+        assertTrue(app.store.messages(7, -100).isEmpty())
         app.panelMember = JSONObject("""{"status":"administrator","user":{"id":7,"is_bot":true}}""")
         app.sendFailure = """{"ok":true,"result":{"message_id":42,"chat":{"id":-100,"type":"supergroup","is_forum":true},
             "is_topic_message":true,"message_thread_id":9,"text":"fixture"}}"""
