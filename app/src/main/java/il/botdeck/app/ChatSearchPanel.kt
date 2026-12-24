@@ -131,16 +131,31 @@ internal class ChatSearchPanel(
         if (disposed) return
         unmark()
         val index = state.select(ids, delta)
-        buttons(index)
-        status.text = if (index < 0) "אין התאמות במכשיר" else "${index + 1} מתוך ${ids.size}"
-        val id = state.selectedId ?: return
-        val row = loadRow(id)
-        if (row == null) {
-            ids = ids.filterNot { it == id }
+        val row = state.selectedId?.let(loadRow)
+        if (index >= 0 && row == null) {
+            // A deletion can race a completed search. Avoid a synchronous walk
+            // through all stale matches while a fresh update is pending.
+            ids = emptyList()
             state.selectedId = null
-            select(0)
+            buttons(-1)
+            status.text = "התוצאה כבר אינה זמינה במכשיר"
             return
         }
+        buttons(index)
+        status.text = if (index < 0) "אין התאמות במכשיר" else "${index + 1} מתוך ${ids.size}"
+        if (row != null) mark(row, center = true)
+    }
+
+    fun onPrepend() {
+        val old = selected ?: return
+        if (disposed || old.parent === content) return
+        // The old page's first bubble may have gained a same-sender neighbour.
+        unmark()
+        val id = state.selectedId ?: return
+        content.findViewWithTag<View>(id)?.let { mark(it, center = false) }
+    }
+
+    private fun mark(row: View, center: Boolean) {
         val body = row.findViewWithTag<TextView>(BODY) ?: return
         selected = row
         previouslyActive = row.isActivated
@@ -157,6 +172,7 @@ internal class ChatSearchPanel(
             styled.setSpan(ForegroundColorSpan(Color.BLACK), range.first, range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         body.text = styled
+        if (!center) return
         androidx.core.view.OneShotPreDrawListener.add(scroll) {
             if (disposed || selected !== row) return@add
             val layout = body.layout

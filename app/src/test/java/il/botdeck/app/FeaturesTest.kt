@@ -467,6 +467,37 @@ class FeaturesTest {
         assertEquals(0, app.sends.get())
     })
 
+    @Test @Config(qualifiers = "en-rUS-w360dp-h580dp")
+    fun globalHitOutsideInitialWindowOpensLocallyAndReturnsToSearch() = runScreen({ _ ->
+        app.store.saveChats(7, listOf(JSONObject("""{"id":22,"type":"private","first_name":"ארכיון"}""")))
+        app.store.saveMessages(7, 22, (1..240).map { id ->
+            JSONObject().put("id", id).put("text", if (id == 80) "יעד ייחודי" else "שורה $id")
+        })
+    }, {
+        searchFor("יעד ייחודי")
+        openResult("ארכיון")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        val target = label("יעד ייחודי").parent as ReplyCell
+        val scroll = views().filterIsInstance<ScrollView>().single()
+        assertTrue(target.isActivated)
+        assertTrue(target.top in scroll.scrollY until scroll.scrollY + scroll.height)
+        assertTrue(views().filterIsInstance<ReplyCell>().count() in 161..239)
+        scroll.scrollTo(0, 0)
+        val first = views().filterIsInstance<ReplyCell>().first()
+        val offset = first.top - scroll.scrollY
+        assertTrue(label("הצגת הודעות קודמות").performClick())
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        assertEquals(240, views().filterIsInstance<ReplyCell>().count())
+        assertEquals(offset, views().single { it.tag == first.tag }.top - scroll.scrollY)
+        assertTrue(target.isActivated)
+        control("חזרה").performClick()
+        waitResults(1)
+        assertEquals("יעד ייחודי", findField().text.toString())
+        assertEquals(0, app.accesses.get())
+        assertEquals(0, app.downloads.get())
+        assertEquals(0, app.sends.get())
+    })
+
     @Test fun removingADayRebindsTheNewGroupEdgeAndKeepsTopicsSeparate() = runScreen({ _ ->
         app.store.saveChats(7, listOf(JSONObject("""{"id":-100,"type":"supergroup","is_forum":true,"title":"קבוצה"}""")))
         app.store.saveMessages(7, -100, (1..40).map { id ->

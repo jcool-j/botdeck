@@ -1278,6 +1278,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         var match: View? = null
         val scroll = content.parent as ScrollView
         val position = resumeAt ?: if (!scrollToEnd) readingPosition(content) else null
+        val priorHeight = content.height
         val rows = MessageRows(content)
         val all = store.messages(bot.optLong("id"), chat.optLong("id"))
             .filter { it.optLong("thread") == draft.threadId }
@@ -1439,8 +1440,13 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         showReturnButton(content)
         if (jumpId != null) return // caller will position the new destination after layout
         if (prepend) {
+            chatSearch?.onPrepend()
             androidx.core.view.OneShotPreDrawListener.add(scroll) {
-                if (root === content && position != null) scroll.scrollTo(0, position.resolve(content))
+                if (root !== content || position == null) return@add
+                // A screen full of service events may have no stable Telegram ID.
+                val y = if (position.id == null && position != ReadingPosition.BOTTOM)
+                    position.fallbackY + (content.height - priorHeight) else position.resolve(content)
+                scroll.scrollTo(0, y.coerceAtLeast(0))
             }
             return
         }
