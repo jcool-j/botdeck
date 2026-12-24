@@ -2,7 +2,7 @@ package il.botdeck.app
 
 import org.json.JSONObject
 
-/** One topic, in local storage order. A jump replaces the range, scrolling grows it. */
+/** One topic, in chronological order. A jump replaces the range, scrolling grows it. */
 internal class MessageWindow {
     companion object { const val PAGE = 60 }
 

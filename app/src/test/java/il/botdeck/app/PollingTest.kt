@@ -34,6 +34,7 @@ class PollingTest {
     }
 
     private val queue = mutableListOf<Long>()
+    private val incoming = mutableMapOf<Long, JSONObject>()
     private val offsets = mutableListOf<Long?>()
     private val acknowledged = mutableListOf<Long>()
     private var beforeResponse: () -> Unit = {}
@@ -60,7 +61,7 @@ class PollingTest {
                         queue.removeAll { it < offset }
                     }
                     val updates = JSONArray(queue.map { id ->
-                        JSONObject().put("update_id", id).put("message", JSONObject()
+                        incoming[id] ?: JSONObject().put("update_id", id).put("message", JSONObject()
                             .put("chat", JSONObject().put("id", 22))
                             .put("message_id", id).put("text", "fixture-$id"))
                     })
@@ -83,6 +84,88 @@ class PollingTest {
         assertEquals(2, events)
         assertEquals(listOf(1200L, 1201L), acknowledged)
         assertTrue(queue.isEmpty())
+    }
+
+    @Test fun delayedBatchAndEditKeepOriginalTimesTopicsAndCursorIndependent() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        val polling = worker(store)
+        fun message(id: Int, date: Int, topic: Int, text: String) = JSONObject()
+            .put("chat", JSONObject("""{"id":-100,"type":"supergroup","title":"פורום","is_forum":true}"""))
+            .put("message_id", id).put("date", date).put("text", text)
+            .put("is_topic_message", true).put("message_thread_id", topic)
+
+        polling.saveMessage(bot, message(30, 200, 10, "בדיקה תגובה")
+            .put("reply_to_message", JSONObject().put("message_id", 10)), outgoing = true)
+        val preview = store.chatPreview(7, -100, null)
+        incoming[502L] = JSONObject().put("update_id", 502).put("message", message(10, 100, 10, "בדיקה מקור"))
+        incoming[501L] = JSONObject().put("update_id", 501).put("message", message(20, 200, 20, "בדיקה אחרת"))
+        queue.addAll(listOf(502L, 501L))
+        polling.pollOnce(bot)
+        assertEquals(503L, store.nextOffset(bot))
+        assertEquals(listOf(10L, 20L, 30L), store.messages(7, -100).map { it.getLong("id") })
+
+        val edit = message(10, 100, 10, "בדיקה ערוכה").put("edit_date", 999)
+        edit.remove("date")
+        edit.remove("message_thread_id")
+        incoming[503L] = JSONObject().put("update_id", 503).put("edited_message", edit)
+        queue.add(503L)
+        polling.pollOnce(bot)
+        val restored = openStore()
+        val rows = restored.messages(7, -100)
+        assertEquals(listOf(10L, 20L, 30L), rows.map { it.getLong("id") })
+        assertEquals(100L, rows.first().getLong("date"))
+        assertEquals("בדיקה ערוכה", rows.first().getString("text"))
+        assertEquals(10L, rows.last().getLong("reply_to"))
+        val last = restored.chatPreview(7, -100, preview)!!
+        assertEquals("בדיקה תגובה", last.text)
+        assertTrue(last.outgoing)
+        assertEquals(10L, last.thread)
+        assertEquals(listOf(30L, 20L, 10L), restored.search(bot, "בדיקה").map { it.messageId })
+        assertEquals(listOf(30L, 10L), chatMatches(rows, 10, "בדיקה"))
+        assertEquals(listOf(20L), chatMatches(rows, 20, "בדיקה"))
+        assertEquals(listOf(null, 503L), offsets)
+        assertEquals(504L, restored.nextOffset(bot))
+    }
+
+    @Test fun legacyUnsortedHistoryAndLateArrivalKeepTheNewestFiveHundred() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        fun row(i: Int) = JSONObject().put("id", i).put("text", "שורה $i")
+            .put("date", now.wall / 1000 - 600 + i)
+        store.saveMessages(77, 22, listOf(row(1)))
+        store.saveMessages(7, 23, listOf(row(1)))
+        val raw = JSONArray((501 downTo 1).map { row(it) })
+        prefs.edit().putString("msgs_7_22", raw.toString()).commit()
+        val expected = (2..501).toList()
+        assertEquals("שורה 501", store.chatPreview(7, 22, null)?.text)
+        assertEquals(expected, store.messages(7, 22).map { it.getInt("id") })
+        worker(store).saveMessage(bot, row(1).put("message_id", 1).put("chat", JSONObject().put("id", 22)))
+        val saved = JSONArray(prefs.getString("msgs_7_22", null)!!)
+        assertEquals(expected, (0 until saved.length()).map { saved.getJSONObject(it).getInt("id") })
+        store.setHistoryDays(bot, 7)
+        assertEquals(expected, openStore().messages(7, 22).map { it.getInt("id") })
+        assertEquals(1, store.messages(7, 23).single().getInt("id"))
+        assertEquals(1, store.messages(77, 22).single().getInt("id"))
+    }
+
+    @Test fun undatedEntriesStayStableAcrossEditsAndExpireWithoutChangingThePreview() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        val polling = worker(store)
+        store.saveMessages(7, 22, listOf(JSONObject().put("text", "ישן")))
+        fun message(id: Int) = JSONObject().put("chat", JSONObject().put("id", 22)).put("message_id", id)
+        polling.saveMessage(bot, message(2).put("text", "ללא זמן"))
+        polling.saveMessage(bot, message(3).put("date", now.wall / 1000 + 1).put("text", "חדש"))
+        now = PollTime(now.wall + day, now.elapsed + day)
+        store.setHistoryDays(bot, 7)
+        polling.saveMessage(bot, message(2).put("text", "עריכה"))
+        assertEquals(listOf("ישן", "עריכה", "חדש"), openStore().messages(7, 22).map { it.getString("text") })
+        assertEquals("חדש", store.chatPreview(7, 22, null)?.text)
+        now = PollTime(now.wall + 7 * day, now.elapsed + 7 * day)
+        val restored = openStore()
+        restored.pruneExpired()
+        assertTrue(restored.messages(7, 22).isEmpty())
     }
 
     @Test fun legacyHighIdWithoutTimeNeverConfirmsNewSequence() {

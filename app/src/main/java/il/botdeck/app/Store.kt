@@ -14,6 +14,33 @@ internal fun chatSummary(chat: JSONObject): JSONObject = JSONObject().apply {
     chatFields.forEach { key -> if (!chat.isNull(key)) put(key, chat.get(key)) }
 }
 
+// A chat is one timeline, including all its forum topics. Sorting is stable: local
+// events without a Telegram ID follow numbered messages in the same second.
+private fun JSONObject.messageTime(): Long = optLong("date").takeIf { it > 0 }
+    ?: optLong("saved_at").coerceAtLeast(0L)
+
+private val chronological = Comparator<JSONObject> { a, b ->
+    val byTime = a.messageTime().compareTo(b.messageTime())
+    if (byTime != 0) byTime else {
+        val left = a.optLong("id")
+        val right = b.optLong("id")
+        when {
+            left > 0 && right > 0 -> left.compareTo(right)
+            left > 0 -> -1
+            right > 0 -> 1
+            else -> 0
+        }
+    }
+}
+
+internal fun orderedHistory(rows: List<JSONObject>): List<JSONObject> {
+    // Avoid allocating a sorted copy for a normal read or an in-order append.
+    for (i in 1 until rows.size) {
+        if (chronological.compare(rows[i - 1], rows[i]) > 0) return rows.sortedWith(chronological)
+    }
+    return rows
+}
+
 /** Local bot identities, encrypted credentials, discovered chats, messages and join requests. */
 class Store internal constructor(
     ctx: Context,
@@ -100,18 +127,21 @@ class Store internal constructor(
 
     fun historyDays(botId: Long) = prefs.getInt("history_$botId", 0)
 
+    internal fun receivedAt() = clock().wall / 1000
+
     private fun retained(list: List<JSONObject>, days: Int): List<JSONObject> {
-        val bounded = list.takeLast(500)
-        if (days == 0) return bounded
-        val now = clock().wall / 1000
+        val ordered = orderedHistory(list)
+        if (days == 0) return ordered.takeLast(500)
+        val now = receivedAt()
         val cutoff = now - days * 86400L
-        return bounded.filter { message ->
-            // Legacy synthetic events can have no Telegram date. Start their age at opt-in.
-            val date = message.optLong("date").takeIf { it > 0 }
-                ?: message.optLong("saved_at").takeIf { it > 0 }
-                ?: now.also { message.put("saved_at", it) }
-            date > cutoff
-        }
+        return ordered.filter { message ->
+            // Start the retention age of undated legacy entries at opt-in, without
+            // manufacturing a Telegram date or moving them ahead of known messages.
+            val ageFrom = message.messageTime().takeIf { it > 0 }
+                ?: message.optLong("retention_start").takeIf { it > 0 }
+                ?: now.also { message.put("retention_start", it) }
+            ageFrom > cutoff
+        }.takeLast(500)
     }
 
     @Synchronized fun messages(botId: Long, chatId: Long): MutableList<JSONObject> =
@@ -127,7 +157,7 @@ class Store internal constructor(
         val thread = message.optLong("thread")
         val outgoing = message.optBoolean("outgoing")
         val text = message.optString("text").take(256).replace('\n', ' ')
-        private val timestamp = date.takeIf { it > 0 } ?: message.optLong("saved_at")
+        private val timestamp = message.messageTime().takeIf { it > 0 } ?: message.optLong("retention_start")
 
         fun validFor(currentKey: String, raw: String, policy: Int, now: Long) =
             key == currentKey && source.get() === raw && days == policy &&
@@ -169,9 +199,10 @@ class Store internal constructor(
                 val array = JSONArray(raw)
                 val messages = List(array.length()) { array.getJSONObject(it) }
                 val oldDays = historyDays(id)
+                val needsAge = days > 0 && messages.any { it.messageTime() == 0L && it.optLong("retention_start") <= 0L }
                 val kept = retained(retained(messages, oldDays), days)
                 if (kept.isEmpty()) edit.remove(key)
-                else if (kept.size != messages.size || days != historyDays(id))
+                else if (kept != messages || days != oldDays || needsAge)
                     edit.putString(key, JSONArray(kept).toString())
             }
         }

@@ -137,6 +137,35 @@ class FeaturesTest {
         assertEquals(0, app.sends.get())
     })
 
+    @Test fun sourceArrivingAfterLocalReplyReordersOpenChatAndRestoresQuoteNavigation() = runScreen({ bot ->
+        val reply = JSONObject("""{"message_id":12,"text":"בדיקה תגובה","date":1733400000,
+            "reply_to_message":{"message_id":11},"chat":{"id":22,"type":"private","first_name":"שיחה"}}""")
+        app.updates.saveMessage(bot, reply, outgoing = true)
+    }, {
+        openConversation()
+        fun cells() = views().filterIsInstance<ReplyCell>().toList()
+        assertEquals(12L, cells().single().tag)
+        val source = JSONObject("""{"message_id":11,"text":"בדיקה מקור","date":1733400000,
+            "from":{"id":6,"first_name":"דנה"},"chat":{"id":22,"type":"private","first_name":"שיחה"}}""")
+        app.updates.saveMessage(app.store.bots().single(), source)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        assertEquals(listOf(11L, 12L), cells().map { it.tag })
+        assertTrue(views().any { it.contentDescription?.startsWith("מעבר להודעת המקור · דנה · בדיקה מקור") == true })
+        tapQuote()
+        assertNotNull(cells().first().foreground)
+        assertTrue(returnButton().isShown)
+        returnButton().performClick()
+        assertNotNull(cells().last().foreground)
+        control("חיפוש בשיחה").performClick()
+        findText("בדיקה")
+        waitForCount("1 מתוך 2")
+        assertTrue(cells().last().isActivated)
+        control("התאמה ישנה יותר").performClick()
+        waitForCount("2 מתוך 2")
+        assertTrue(cells().first().isActivated)
+        assertEquals(0, app.sends.get())
+    })
+
     @Test fun quotePreviewJumpsToOriginalAndMissingSourceStaysLocal() = runScreen(::conversation, {
         openConversation()
         val source = label("הודעה 1 לדוגמה").parent as ReplyCell

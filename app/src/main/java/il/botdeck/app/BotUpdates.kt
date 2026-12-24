@@ -171,11 +171,25 @@ internal class BotUpdates(
             if (!name.isNullOrBlank()) rec.put("topic_name", name).put("text", "נושא: $name")
         }
         if (!rec.optBoolean("outgoing")) incomingMedia(msg)?.let { rec.put("media", it) }
-        val idx = msgs.indexOfFirst { it.optLong("id") == rec.optLong("id") && it.optLong("id") != 0L }
+        val id = rec.optLong("id")
+        val idx = if (id > 0) msgs.indexOfFirst { it.optLong("id") == id } else -1
         if (idx >= 0) {
-            if (msgs[idx].optBoolean("outgoing")) rec.put("outgoing", true)
+            val original = msgs[idx]
+            // Edits replace the original row. Neither edit_date nor receipt time
+            // changes its position, including an edit missing its topic or date.
+            if (original.optBoolean("outgoing")) rec.put("outgoing", true)
+            if (original.optLong("date") > 0) rec.put("date", original.getLong("date"))
+            if (original.optLong("thread") > 0) rec.put("thread", original.getLong("thread"))
+            if (rec.optLong("date") <= 0) {
+                for (key in listOf("saved_at", "retention_start")) {
+                    if (original.has(key)) rec.put(key, original.getLong(key))
+                }
+            }
             msgs[idx] = rec
-        } else msgs.add(rec)
+        } else {
+            if (rec.optLong("date") <= 0) rec.put("saved_at", store.receivedAt())
+            msgs.add(rec)
+        }
         store.saveMessages(botId, chatId, msgs)
         if (notify) changed(botId, chatId, false)
     }
