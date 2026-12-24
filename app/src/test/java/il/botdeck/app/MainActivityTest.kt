@@ -28,6 +28,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 internal class OfflineApp : BotDeckApp() {
+    val scheduleKey = javax.crypto.KeyGenerator.getInstance("AES").generateKey()
+    override val schedules by lazy {
+        ScheduleQueue(this, cipher = { name -> GcmBotTokenCipher(name) { scheduleKey } })
+    }
     override val store by lazy {
         Store(this, object : BotTokenCipher {
             override fun encrypt(botId: Long, token: String) = "fixture-box"

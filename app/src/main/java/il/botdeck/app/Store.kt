@@ -85,7 +85,13 @@ class Store internal constructor(
         } catch (_: Exception) { false }
     }
 
-    @Synchronized fun bots(): MutableList<JSONObject> = readList("bots").onEach { bot ->
+    @Synchronized fun bots(): MutableList<JSONObject> = readList("bots").onEach(::unlock)
+
+    @Synchronized fun currentBot(id: Long, revision: String): JSONObject? =
+        readList("bots").firstOrNull { revision.isNotBlank() && it.optLong("id") == id &&
+            it.optString("credential_revision") == revision }?.also(::unlock)
+
+    private fun unlock(bot: JSONObject) {
         // Callers may use a plaintext token in memory, but never receive the encrypted box to save back.
         val box = bot.optString("token_box")
         bot.remove("token"); bot.remove("token_box")

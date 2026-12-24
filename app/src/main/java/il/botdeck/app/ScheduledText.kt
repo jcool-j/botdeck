@@ -1,0 +1,202 @@
+package il.botdeck.app
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.UUID
+
+internal const val MAX_DELAY_MS = 5 * 60_000L
+
+internal enum class ScheduleState {
+    WAITING, MISSED, BLOCKED, REJECTED, UNCERTAIN, SENT, CANCELLED
+}
+
+// Keep sensitive fields out of toString, job parameters, logs and saved instance state.
+internal class ScheduledText(
+    val id: String, val bot: Long, val scope: SendScope, val due: Long, val text: String,
+    val type: String, val forum: Boolean, val state: ScheduleState = ScheduleState.WAITING
+) {
+    val route: String get() {
+        val address = "$bot:${scope.credential}:${scope.chat}:${scope.topic}"
+        return java.util.Base64.getEncoder().encodeToString(
+            MessageDigest.getInstance("SHA-256").digest(address.toByteArray()))
+    }
+
+    fun values(next: ScheduleState, cipher: (String) -> BotTokenCipher): ContentValues {
+        val json = JSONObject().put("bot", bot).put("revision", scope.credential)
+            .put("chat", scope.chat).put("topic", scope.topic).put("due", due)
+            .put("type", type).put("forum", forum)
+        // The body is no longer needed once a worker has claimed this delivery.
+        if (next == ScheduleState.WAITING) json.put("text", text)
+        return ContentValues().apply {
+            put("id", id)
+            put("route", route)
+            put("state", next.name)
+            put("box", cipher("$id:$route:$next").encrypt(0, json.toString()))
+        }
+    }
+}
+
+internal interface ScheduleWake {
+    fun register(job: Int, id: String, delay: Long): Boolean
+    fun cancel(job: Int)
+}
+
+/** One immutable, manually confirmed plain text per bot credential/chat/topic. All calls off the UI thread. */
+internal class ScheduleQueue(
+    private val app: BotDeckApp,
+    private val wake: ScheduleWake = AndroidScheduleWake(app),
+    private val now: () -> Long = System::currentTimeMillis,
+    private val cipher: (String) -> BotTokenCipher = ::scheduleCipher
+) : SQLiteOpenHelper(app, "scheduled.db", null, 1) {
+    override fun onConfigure(db: SQLiteDatabase) {
+        db.execSQL("PRAGMA synchronous=FULL")
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE deliveries (job INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT UNIQUE NOT NULL, route TEXT UNIQUE NOT NULL, state TEXT NOT NULL, box TEXT NOT NULL)""")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = error("גרסת תור לא נתמכת")
+
+    private fun read(db: SQLiteDatabase, column: String, key: String): Pair<Int, ScheduledText>? =
+        db.query("deliveries", null, "$column=?", arrayOf(key), null, null, null).use { c ->
+            if (!c.moveToFirst()) return null
+            fun value(name: String) = c.getString(c.getColumnIndexOrThrow(name))
+            val id = value("id")
+            val route = value("route")
+            val state = ScheduleState.valueOf(value("state"))
+            val json = JSONObject(cipher("$id:$route:$state").decrypt(0, value("box")))
+            val scope = SendScope(json.getString("revision"), json.getLong("chat"), json.getLong("topic"))
+            val item = ScheduledText(id, json.getLong("bot"), scope, json.getLong("due"),
+                json.optString("text"), json.getString("type"), json.getBoolean("forum"), state)
+            check(item.route == route)
+            value("job").toInt() to item
+        }
+
+    private fun currentChat(bot: Long, scope: SendScope): JSONObject {
+        check(app.store.isCurrentCredential(bot, scope.credential))
+        val chat = app.store.chats(bot).single { it.getLong("id") == scope.chat }
+        check(!chat.optBoolean("bot_blocked") && scope.chat != 0L && scope.topic >= 0)
+        if (scope.topic > 0) check(chat.isForum() &&
+            app.store.messages(bot, scope.chat).any { it.optLong("thread") == scope.topic })
+        return chat
+    }
+
+    fun lookup(bot: Long, scope: SendScope): ScheduledText? {
+        if (!app.store.isCurrentCredential(bot, scope.credential)) return null
+        val route = ScheduledText("", bot, scope, 0, "", "", false).route
+        val item = read(readableDatabase, "route", route)?.second ?: return null
+        check(item.bot == bot && item.scope == scope)
+        if (item.state == ScheduleState.WAITING && now() - item.due > MAX_DELAY_MS) {
+            transition(item, ScheduleState.MISSED)
+            return read(readableDatabase, "id", item.id)?.second
+        }
+        return item
+    }
+
+    // Editing replaces the UUID. A stale wake-up cannot claim the replacement, even after a rollback.
+    fun schedule(bot: Long, scope: SendScope, text: String, due: Long, replace: String? = null): String {
+        require(text.isNotBlank() && text.length <= 4096 && due > now())
+        val chat = currentChat(bot, scope)
+        val item = ScheduledText(UUID.randomUUID().toString(), bot, scope, due, text,
+            chat.getString("type"), chat.isForum())
+        val values = item.values(ScheduleState.WAITING, cipher)
+        val db = writableDatabase
+        var obsolete: Int? = null
+        db.beginTransaction()
+        try {
+            val prior = read(db, "route", item.route)
+            if (prior != null) {
+                val old = prior.second
+                check(old.id == replace && old.state == ScheduleState.WAITING && old.due > now())
+                check(db.delete("deliveries", "id=?", arrayOf(old.id)) == 1)
+                obsolete = prior.first
+            } else check(replace == null)
+            val job = Math.toIntExact(db.insertOrThrow("deliveries", null, values))
+            val delay = due - now()
+            check(delay > 0 && wake.register(job, item.id, delay))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        obsolete?.let { runCatching { wake.cancel(it) } }
+        return item.id
+    }
+
+    fun cancel(bot: Long, scope: SendScope, id: String): Boolean {
+        if (!app.store.isCurrentCredential(bot, scope.credential)) return false
+        val (job, item) = read(readableDatabase, "id", id) ?: return false
+        if (item.bot != bot || item.scope != scope || item.state != ScheduleState.WAITING ||
+            !transition(item, ScheduleState.CANCELLED)) return false
+        runCatching { wake.cancel(job) }
+        return true
+    }
+
+    fun dismiss(bot: Long, scope: SendScope, id: String): Boolean {
+        val item = lookup(bot, scope) ?: return false
+        if (item.id != id || item.state == ScheduleState.WAITING) return false
+        return writableDatabase.delete("deliveries", "id=? AND state=?", arrayOf(id, item.state.name)) == 1
+    }
+
+    private fun transition(item: ScheduledText, next: ScheduleState, from: ScheduleState = ScheduleState.WAITING) =
+        writableDatabase.update("deliveries", item.values(next, cipher),
+            "id=? AND state=?", arrayOf(item.id, from.name)) == 1
+
+    private fun verify(item: ScheduledText) = currentChat(item.bot, item.scope).also {
+        check(it.getString("type") == item.type && it.isForum() == item.forum)
+    }
+
+    fun deliver(id: String, stopped: () -> Boolean = { false }) {
+        val item = read(readableDatabase, "id", id)?.second ?: return
+        if (item.state != ScheduleState.WAITING || stopped()) return
+        fun timely(): Boolean {
+            val delta = now() - item.due
+            if (delta in 0..MAX_DELAY_MS) return true
+            transition(item, if (delta < 0) ScheduleState.BLOCKED else ScheduleState.MISSED)
+            return false
+        }
+        if (!timely()) return
+        val scope = item.scope
+        val bot: JSONObject
+        val client: TelegramApi
+        val params = JSONObject().put("chat_id", scope.chat).withThread(scope.topic).put("text", item.text)
+        try {
+            bot = checkNotNull(app.store.currentBot(item.bot, scope.credential))
+            client = app.updates.api(bot)
+            val access = fetchChatAccess(client, bot, verify(item), scope)
+            check(access.canSend(SendKind.TEXT) &&
+                !(access.role == BotRole.MEMBER && access.defaultPermissions == null))
+            verify(item)
+        } catch (_: Exception) {
+            if (timely()) transition(item, ScheduleState.BLOCKED)
+            return
+        }
+        // Durable compare-and-set BEFORE the only network write. Process death, parallel workers,
+        // OS redelivery and cancellation can never turn this UUID back into WAITING.
+        if (stopped() || !timely() || !transition(item, ScheduleState.UNCERTAIN)) return
+        fun finish(state: ScheduleState) = transition(item, state, ScheduleState.UNCERTAIN)
+        try {
+            verify(item)
+            check(!stopped())
+        } catch (_: Exception) {
+            finish(ScheduleState.BLOCKED)
+            return
+        }
+        val late = now() - item.due
+        if (late !in 0..MAX_DELAY_MS) {
+            finish(if (late < 0) ScheduleState.BLOCKED else ScheduleState.MISSED)
+            return
+        }
+        val result = try { client.callObj("sendMessage", params) } catch (e: Exception) {
+            if (e is ApiException && e.rejected) finish(ScheduleState.REJECTED)
+            return
+        }
+        if (result.optLong("message_id") <= 0 || result.optJSONObject("chat")?.optLong("id") != scope.chat ||
+            forumThread(result) != scope.topic) return
+        finish(ScheduleState.SENT)
+        app.updates.saveMessage(bot, result, outgoing = true, sentThread = scope.topic)
+    }
+}

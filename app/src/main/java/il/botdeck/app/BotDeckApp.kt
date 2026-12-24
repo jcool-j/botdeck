@@ -6,6 +6,7 @@ import android.os.Looper
 
 internal open class BotDeckApp : Application() {
     internal open val store by lazy { Store(this) }
+    internal open val schedules by lazy { ScheduleQueue(this) }
     internal val wallpapers by lazy { WallpaperStore(this) }
     internal open fun client(token: String) = TelegramApi(token)
 
