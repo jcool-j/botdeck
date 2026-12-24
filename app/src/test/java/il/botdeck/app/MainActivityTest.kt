@@ -38,6 +38,21 @@ internal class OfflineApp : BotDeckApp() {
     val adminLoads = AtomicInteger()
     var protectChat = false
     val downloads = AtomicInteger()
+    @Volatile var downloadBytes = "abc".toByteArray()
+    @Volatile var holdDownload = false
+    @Volatile var failDownload = false
+    val releaseDownload = CountDownLatch(1)
+    val disconnected = AtomicInteger()
+
+    private fun fileStream(): java.io.InputStream = object : java.io.ByteArrayInputStream(downloadBytes) {
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+            if (pos > 0) {
+                if (holdDownload) releaseDownload.await(10, TimeUnit.SECONDS)
+                if (failDownload) throw java.io.IOException("fixture-private")
+            }
+            return super.read(bytes, offset, if (pos == 0) minOf(length, 1) else length)
+        }
+    }
     val sentBodies = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
     val uploads = java.util.concurrent.CopyOnWriteArrayList<String>()
     @Volatile var holdUpload = false
@@ -59,11 +74,17 @@ internal class OfflineApp : BotDeckApp() {
         object : HttpURLConnection(target) {
             override fun connect() = Unit
             override fun usingProxy() = false
-            override fun disconnect() = Unit
+            override fun disconnect() {
+                if (target.path.endsWith("test.pdf")) {
+                    disconnected.incrementAndGet()
+                    releaseDownload.countDown()
+                }
+            }
             override fun getResponseCode() = 200
             private val body = ByteArrayOutputStream()
             override fun getOutputStream() = body
-            override fun getInputStream() = when (target.path.substringAfterLast('/')) {
+            override fun getInputStream(): java.io.InputStream =
+                if (target.path.endsWith("test.pdf")) fileStream() else when (target.path.substringAfterLast('/')) {
                 "getUpdates" -> {
                     polls.incrementAndGet()
                     polling.countDown()
@@ -90,9 +111,8 @@ internal class OfflineApp : BotDeckApp() {
                 "getChatMember" -> """{"ok":true,"result":{"status":"member"}}"""
                 "getFile" -> {
                     downloads.incrementAndGet()
-                    """{"ok":true,"result":{"file_path":"documents/test.pdf","file_size":3}}"""
+                    """{"ok":true,"result":{"file_path":"documents/test.pdf","file_size":${downloadBytes.size}}}"""
                 }
-                "test.pdf" -> "abc"
                 "sendPhoto" -> {
                     val multipart = body.toString("UTF-8")
                     uploads.add(multipart)

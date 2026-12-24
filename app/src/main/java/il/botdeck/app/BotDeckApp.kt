@@ -10,6 +10,11 @@ internal open class BotDeckApp : Application() {
     internal open fun client(token: String) = TelegramApi(token)
 
     private val ui = Handler(Looper.getMainLooper())
+    internal val downloadsWorker by lazy {
+        java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+            Thread(task, "BotDeck incoming media").apply { isDaemon = true }
+        }
+    }
     internal val mediaCache by lazy { MediaCache(java.io.File(cacheDir, "incoming")) }
     private val cleanup = object : Runnable {
         override fun run() {

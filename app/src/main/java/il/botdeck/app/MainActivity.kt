@@ -52,7 +52,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val list: DialogPosition?,
         val composer: Composer?,
         val reading: ReadingPosition? = null,
-        val search: DeviceSearchState? = null
+        val search: DeviceSearchState? = null,
+        val media: MediaSession? = null
     )
     private var deviceState: DeviceSearchState? = null
     private var devicePanel: DeviceSearchPanel? = null
@@ -248,7 +249,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val restoreChat = savedInstanceState?.getLong("active_chat")?.let { id ->
             restoreBot?.let { store.chats(it.optLong("id")).find { chat -> chat.optLong("id") == id } }
         }
-        val retained = (lastNonConfigurationInstance as? RetainedScreen)?.takeIf {
+        val previousScreen = lastNonConfigurationInstance as? RetainedScreen
+        val retained = previousScreen?.takeIf {
             it.revision == restoreBot?.optString("credential_revision")
         }
         listPosition = retained?.list
@@ -270,6 +272,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         else if (restoreBot != null) showChats(restoreBot) else showBots()
         if (savedInstanceState?.getBoolean("wallpaper_gallery_open") == true) pendingWallpaper = activeWallpaperChat()
         pendingUpload = savedInstanceState?.getBundle("upload")
+        previousScreen?.media?.let { session ->
+            if (retained?.composer === draft && session.target.scope == draft.scope &&
+                session.target.botId == currentBot?.optLong("id")) mediaSession = session
+            else session.close()
+        }
         if (!migrated) toast("לא ניתן להצפין טוקנים ישנים. הטוקנים לא נמחקו, נסה לפתוח מחדש את האפליקציה.")
     }
 
@@ -280,7 +287,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         rememberInput()
         val active = draft.takeIf { currentChat != null }
         return RetainedScreen(bot.getString("credential_revision"), listPosition, active,
-            if (active != null) root?.let(::readingPosition) else null, deviceState)
+            if (active != null) root?.let(::readingPosition) else null, deviceState,
+            mediaSession?.also { it.changed = null; mediaSession = null })
     }
 
     @Suppress("DEPRECATION")
@@ -288,6 +296,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     override fun onBackPressed() {
         val bot = currentBot
         when {
+            mediaSession != null -> closeMedia()
             chatSearch != null -> chatSearch?.close()
             bot == null -> super.onBackPressed()
             devicePanel != null -> showChats(bot)
@@ -311,7 +320,18 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         outState.putBoolean("wallpaper_gallery_open", pendingWallpaper != null)
     }
 
+    override fun onResume() {
+        super.onResume()
+        mediaSession?.let { observeMedia(it) }
+    }
+
+    override fun onPause() {
+        mediaSession?.changed = null
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        closeMedia()
         fileConfirmation?.dismiss()
         fileConfirmation = null
         devicePanel?.dispose()
@@ -374,6 +394,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     override fun onChanged(botId: Long, chatId: Long, roleChanged: Boolean) {
+        mediaSession?.target?.let {
+            if (it.botId == botId && it.scope.chat == chatId && !it.available(store)) closeMedia()
+        }
         if (roleChanged) accessByChat.remove(botId to chatId)
         val bot = currentBot?.takeIf { it.optLong("id") == botId } ?: return
         val chat = currentChat
@@ -469,6 +492,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun screen(title: String, back: (() -> Unit)? = null, actions: List<Pair<String, () -> Unit>> = emptyList(),
                        isChat: Boolean = false, subtitle: String? = null, avatarId: Long? = null,
                        onIdentity: (() -> Unit)? = null, dialogList: ListView? = null): LinearLayout {
+        closeMedia()
         devicePanel?.dispose()
         devicePanel = null
         chatSearch?.dispose()
@@ -1539,53 +1563,137 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
+    private var mediaSession: MediaSession? = null
+    private var mediaDialog: android.app.Dialog? = null
+    private var downloadStatus: TextView? = null
+
+    private fun closeMedia() {
+        mediaSession?.close()
+        mediaSession = null
+        mediaDialog?.dismiss()
+        mediaDialog = null
+        downloadStatus = null
+    }
+
     private fun openMedia(bot: JSONObject, chat: JSONObject, message: JSONObject, media: JSONObject) {
-        val owner = draft
-        val photo = media.optBoolean("photo")
-        val botId = bot.getLong("id")
-        val chatId = chat.getLong("id")
-        fun available() = store.isCurrent(bot) && store.messages(botId, chatId).any {
-            it.optLong("id") == message.optLong("id") &&
-                it.optJSONObject("media")?.optString("file_id") == media.optString("file_id")
-        }
-        bgTask {
-            if (!available()) throw ApiException("הקובץ כבר אינו זמין בהיסטוריה המקומית")
-            val file = app.mediaCache.fetch(botId, api(bot), media)
-            val bitmap = if (photo) try {
-                val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                android.graphics.BitmapFactory.decodeFile(file.path, options)
-                if (options.outWidth <= 0 || options.outHeight <= 0) throw ApiException("תמונה לא תקינה")
-                options.inJustDecodeBounds = false
-                while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize.coerceAtLeast(1) > 1600)
-                    options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
-                android.graphics.BitmapFactory.decodeFile(file.path, options) ?: throw ApiException("לא ניתן לפתוח את התמונה")
-            } finally { file.delete() } else null
-            if (!available()) { file.delete(); return@bgTask null }
-            val handler = Handler(Looper.getMainLooper())
-            if (!photo) handler.postDelayed({ file.delete() }, MEDIA_TTL)
-            post {
-                if (owner !== draft || !store.isCurrent(bot)) { file.delete(); return@post }
-                if (bitmap != null) {
-                    val view = ImageView(this).apply {
-                        adjustViewBounds = true
-                        contentDescription = "תמונה · ${message.optString("text")}"
-                        setImageBitmap(bitmap)
-                    }
-                    val dialog = AlertDialog.Builder(this).setView(view).setPositiveButton("סגירה", null).create()
-                    dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-                    dialog.present()
-                } else try {
-                    val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.incoming", file)
-                    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, media.getString("mime"))
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    startActivity(Intent.createChooser(intent, "פתיחת מסמך"))
-                } catch (_: Exception) {
-                    file.delete()
-                    toast("לא נמצא יישום מתאים לפתיחת המסמך")
-                }
+        if (draft.revision != bot.optString("credential_revision") || draft.chatId != chat.optLong("id") ||
+            draft.threadId != message.optLong("thread")) return
+        startMedia(MediaTarget(bot.getLong("id"), draft.scope, message.getLong("id"), media))
+    }
+
+    private fun startMedia(target: MediaTarget) {
+        val bot = currentBot ?: return
+        if (target.scope != draft.scope || target.botId != bot.optLong("id") || isFinishing || isDestroyed) return
+        closeMedia()
+        val session = MediaSession(target)
+        mediaSession = session
+        observeMedia(session)
+        session.start(app, bot)
+    }
+
+    private fun observeMedia(session: MediaSession) {
+        session.changed = { if (mediaSession === session && !isFinishing && !isDestroyed) showMedia(session) }
+        session.changed?.invoke()
+    }
+
+    private fun showMedia(session: MediaSession) {
+        val target = session.target
+        if (draft.scope != target.scope || currentBot?.optLong("id") != target.botId) return closeMedia()
+        val image = session.bitmap
+        val file = session.document
+        val error = session.failure
+        fun cancel() { if (mediaSession === session) closeMedia() }
+        if (image == null && file == null && error == null) {
+            val status = downloadStatus ?: tv("", 16f, INK).apply {
+                setPaddingRelative(dp(24), dp(8), dp(24), dp(12))
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                downloadStatus = this
+                val title = menuTitle(if (target.photo) "הורדת תמונה" else "הורדת מסמך")
+                title.leading(R.drawable.tg_msg_download)
+                mediaDialog = AlertDialog.Builder(this@MainActivity).setCustomTitle(title).setView(this)
+                    .setNegativeButton("ביטול ההורדה") { _, _ -> cancel() }
+                    .setOnCancelListener { cancel() }.create().present(sheet = true)
             }
-            null
+            fun number(n: Long) = String.format(Locale.US, "%,d", n)
+            status.text = when {
+                session.received == 0L -> "ממתין לנתוני הקובץ…"
+                session.expected > 0 -> "התקבלו ${number(session.received)} מתוך ${number(session.expected)} בתים"
+                else -> "התקבלו ${number(session.received)} בתים"
+            }
+            return
         }
+        if (!target.available(store)) {
+            closeMedia()
+            toast("הקובץ כבר אינו זמין בהיסטוריה המקומית")
+            return
+        }
+        if (downloadStatus == null && mediaDialog?.isShowing == true) return
+        mediaDialog?.dismiss()
+        downloadStatus = null
+        if (image != null) {
+            showPhoto(session, image)
+            return
+        }
+        if (file != null && file.exists()) {
+            try {
+                val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.incoming", file)
+                val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, target.media.getString("mime"))
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                startActivity(Intent.createChooser(intent, "פתיחת מסמך"))
+                session.handedToViewer()
+                closeMedia()
+            } catch (_: Exception) {
+                closeMedia()
+                toast("לא נמצא יישום מתאים לפתיחת המסמך")
+            }
+            return
+        }
+        val explanation = (error ?: "פג תוקף הקובץ הזמני") +
+            if (target.photo) "" else "\nניסיון נוסף יאפשר פתיחה ביישום חיצוני שיקבל גישה לקובץ."
+        mediaDialog = AlertDialog.Builder(this).setCustomTitle(menuTitle("לא ניתן לפתוח את הקובץ"))
+            .setMessage(explanation).setNegativeButton("סגירה") { _, _ -> cancel() }
+            .setPositiveButton(if (target.photo) "ניסיון חוזר" else "הורדה ופתיחה") { _, _ ->
+                if (session === mediaSession) startMedia(target)
+            }.setOnCancelListener { cancel() }.create().present()
+    }
+
+    private fun showPhoto(session: MediaSession, bitmap: Bitmap) {
+        val viewer = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        viewer.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        val percent = tv("", 16f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        lateinit var photo: ZoomPhoto
+        val smaller = btn("−", false) { photo.zoomTo(session.zoom.scale - 0.5f) }
+        val larger = btn("+", false) { photo.zoomTo(session.zoom.scale + 0.5f) }
+        smaller.contentDescription = "הקטנת התמונה"
+        larger.contentDescription = "הגדלת התמונה"
+        fun update(scale: Float) {
+            percent.text = "${Math.round(scale * 100)}%"
+            smaller.isEnabled = scale > 1f
+            larger.isEnabled = scale < 3f
+            smaller.alpha = if (smaller.isEnabled) 1f else .5f
+            larger.alpha = if (larger.isEnabled) 1f else .5f
+        }
+        photo = ZoomPhoto(this, bitmap, session.zoom, ::update)
+        update(session.zoom.scale)
+        viewer.setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setBackgroundColor(Color.BLACK)
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(iconButton("close", "סגירת התמונה", Color.WHITE) { viewer.cancel() })
+                addView(percent, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(smaller, LinearLayout.LayoutParams(dp(48), dp(48)))
+                addView(larger, LinearLayout.LayoutParams(dp(48), dp(48)))
+            })
+            addView(photo, LinearLayout.LayoutParams(-1, 0, 1f))
+        })
+        viewer.setOnCancelListener { if (mediaSession === session) closeMedia() }
+        mediaDialog = viewer
+        viewer.show()
     }
 
     private fun chooseTopic(bot: JSONObject, chat: JSONObject, select: (Long, String) -> Unit) {

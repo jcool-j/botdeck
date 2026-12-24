@@ -123,6 +123,17 @@ has no equivalent to Telegram's account-side send queue. The byte counter
 measures local payload reads. The server acknowledgement is tracked separately.
 No new assets or account dependencies were imported.
 
+## Incoming photos and documents (2026-12-24)
+
+PhotoZoom.kt adapts the focus translation, 3× double-tap target and pan bounds in
+[PhotoViewer.onDoubleTap](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java#L21148-L21169)
+and [updateMinMax](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java#L18978-L19004).
+Copyright Nikolai Kudashov, 2013–2018, GPL v2 or later. BotDeck uses Kotlin,
+a single Android image matrix and native gesture detectors, with accessible
+zoom controls. Existing tg_msg_download and tg_ic_ab_close artwork is reused.
+No Telegram account gallery, file loader, sharing service or prefetch was
+imported. MediaSession and the cancellable Bot API download are local code.
+
 ## Offline previews
 
 These are Robolectric API 34 native renders of the activity content at 390 × 790 mdpi,

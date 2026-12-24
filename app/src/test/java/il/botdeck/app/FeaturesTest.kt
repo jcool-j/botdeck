@@ -46,6 +46,7 @@ class FeaturesTest {
             app.releaseSend.countDown()
             app.releaseAccess.countDown()
             app.releaseUpload.countDown()
+            app.releaseDownload.countDown()
             app.releasePoll.countDown()
             controller.pause().stop().destroy()
         }
@@ -1428,6 +1429,134 @@ class FeaturesTest {
         waitForCount("לא נמצאו תוצאות במכשיר")
         assertEquals("שיחה", findField().text.toString())
         assertEquals(0, app.accesses.get())
+    })
+
+    private fun incomingFiles(bot: JSONObject) {
+        val chat = JSONObject("""{"id":22,"type":"private","first_name":"שיחה"}""")
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":51,"document":{"file_id":"doc","mime_type":"application/pdf"}}""")
+            .put("chat", chat))
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":52,"photo":[{"file_id":"picture","width":20,"height":20}]}""")
+            .put("chat", chat))
+    }
+
+    private fun mediaLabel(prefix: String) = dialog()?.takeIf { it.isShowing }?.window?.decorView?.tree()
+        ?.filterIsInstance<TextView>()?.firstOrNull { it.text.startsWith(prefix) }
+
+    private fun partialDocument() {
+        app.holdDownload = true
+        click("פתיחת מסמך")
+        assertEquals(0, app.downloads.get())
+        choose("הורדה ופתיחה")
+        await { mediaLabel("התקבלו 1 מתוך 3 בתים") != null }
+    }
+
+    private fun awaitMediaCleanup() {
+        app.downloadsWorker.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(java.io.File(app.cacheDir, "incoming").listFiles().orEmpty().isEmpty())
+    }
+
+    @Test fun rotationKeepsOneTransferAndCancelDropsPartialDocument() = runScreen(::incomingFiles, { controller ->
+        openConversation()
+        partialDocument()
+        controller.recreate()
+        activity = controller.get()
+        await { mediaLabel("התקבלו 1 מתוך 3 בתים") != null }
+        assertEquals(1, app.downloads.get())
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, mediaLabel("התקבלו")!!.accessibilityLiveRegion)
+        assertEquals("ביטול ההורדה", dialog().getButton(AlertDialog.BUTTON_NEGATIVE).text.toString())
+        dialog().getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        await { app.disconnected.get() > 0 }
+        awaitMediaCleanup()
+        assertNull(shadowOf(activity).peekNextStartedActivity())
+    })
+
+    @Test fun protectionEnabledDuringTransferPreventsOpeningAndErasesCopy() = runScreen(::incomingFiles, {
+        openConversation()
+        partialDocument()
+        app.protectChat = true
+        app.releaseDownload.countDown()
+        await { mediaLabel("אין אפשרות לפתוח מסמך") != null }
+        awaitMediaCleanup()
+        assertNull(shadowOf(activity).peekNextStartedActivity())
+    })
+
+    @Test fun deletionWhileDownloadingCannotLaunchViewer() = runScreen(::incomingFiles, {
+        openConversation()
+        partialDocument()
+        app.store.deleteMessage(app.store.bots().single(), 22, 51)
+        app.releaseDownload.countDown()
+        awaitMediaCleanup()
+        assertNull(shadowOf(activity).peekNextStartedActivity())
+    })
+
+    @Test fun changingBotCancelsDownloadEvenWhenChatIdsMatch() = runScreen({ bot ->
+        incomingFiles(bot)
+        val other = app.store.saveBot(JSONObject("""{"id":8,"first_name":"Second"}"""), "8:fixture")
+        incomingFiles(other)
+    }, {
+        try {
+            openConversation()
+            partialDocument()
+            control("חזרה").performClick()
+            control("חזרה").performClick()
+            click("Second")
+            click("שיחה")
+            await { app.disconnected.get() > 0 }
+            awaitMediaCleanup()
+            assertEquals(1, app.downloads.get())
+            assertNull(shadowOf(activity).peekNextStartedActivity())
+            assertFalse(dialog()?.isShowing == true)
+        } finally {
+            app.store.removeBot(8)
+        }
+    })
+
+    @Test fun interruptedDocumentRequiresManualRetryAndKeepsUriPrivate() = runScreen(::incomingFiles, {
+        openConversation()
+        app.failDownload = true
+        click("פתיחת מסמך")
+        choose("הורדה ופתיחה")
+        await { mediaLabel("ההורדה נקטעה") != null }
+        awaitMediaCleanup()
+        assertFalse(mediaLabel("ההורדה")!!.text.contains("fixture-private"))
+        assertEquals(1, app.downloads.get())
+        assertNull(shadowOf(activity).peekNextStartedActivity())
+        app.failDownload = false
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { shadowOf(activity).peekNextStartedActivity() != null }
+        assertEquals(Intent.ACTION_CHOOSER, shadowOf(activity).nextStartedActivity.action)
+        assertEquals(2, app.downloads.get())
+        app.mediaCache.clean(7)
+    })
+
+    @Test @Config(qualifiers = "en-rUS-w320dp-h520dp-night")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun manualPhotoZoomRotationAndClosePreserveChat() = runScreen(::incomingFiles, { controller ->
+        val bitmap = android.graphics.Bitmap.createBitmap(20, 20, android.graphics.Bitmap.Config.ARGB_8888)
+        app.downloadBytes = java.io.ByteArrayOutputStream().also {
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+        }.toByteArray()
+        openConversation()
+        typeQuery("טיוטה")
+        assertEquals(0, app.downloads.get())
+        click("פתיחת תמונה")
+        fun viewer() = org.robolectric.shadows.ShadowDialog.getLatestDialog()
+        fun contents() = viewer().window!!.decorView.tree()
+        await { contents().any { it is ZoomPhoto } }
+        assertTrue(viewer().window!!.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0)
+        contents().first { it.contentDescription == "הגדלת התמונה" }.performClick()
+        assertTrue(contents().filterIsInstance<TextView>().any { it.text.toString() == "150%" })
+        controller.recreate()
+        activity = controller.get()
+        await { contents().filterIsInstance<TextView>().any { it.text.toString() == "150%" } }
+        contents().first { it.contentDescription == "הקטנת התמונה" }.performClick()
+        assertTrue(contents().filterIsInstance<TextView>().any { it.text.toString() == "100%" })
+        contents().first { it.contentDescription == "סגירת התמונה" }.performClick()
+        await { !viewer().isShowing && views().filterIsInstance<EditText>().any { it.isEnabled } }
+        assertEquals("טיוטה", findField().text.toString())
+        assertEquals(1, app.downloads.get())
+        awaitMediaCleanup()
     })
 
     @Test fun offlineSearchOpensCaptionAndDocumentIsSharedOnlyAfterConfirmation() = runScreen({ bot ->

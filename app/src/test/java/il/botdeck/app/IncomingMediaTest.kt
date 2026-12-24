@@ -51,6 +51,58 @@ class IncomingMediaTest {
         assertFalse(lost.message!!.contains("7:fixture"))
     }
 
+    @Test fun localCancellationStopsBeforeAnotherChunkAndDeletesPartialCopy() {
+        val dir = java.nio.file.Files.createTempDirectory("media").toFile()
+        try {
+            val cache = MediaCache(dir)
+            lateinit var control: DownloadControl
+            control = DownloadControl { n, expected ->
+                assertEquals(3L, n)
+                assertEquals(3L, expected)
+                control.cancel()
+            }
+            assertThrows(java.util.concurrent.CancellationException::class.java) {
+                cache.fetch(7, api("file"), media, control)
+            }
+            assertTrue(dir.listFiles()!!.isEmpty())
+            val retry = cache.fetch(7, api("file"), media)
+            assertEquals("abc", retry.readText())
+            cache.clean(8)
+            assertTrue(retry.exists())
+            cache.clean(7)
+            assertFalse(retry.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun unknownLengthUsesActualByteCountAndPreCancelledWorkDoesNotOpenConnections() {
+        val events = mutableListOf<Pair<Long, Long>>()
+        val control = DownloadControl { bytes, size -> events += bytes to size }
+        val data = ByteArray(300000)
+        copyDownload(data.inputStream(), ByteArrayOutputStream(), -1, control)
+        assertEquals(data.size.toLong() to -1L, events.last())
+        assertTrue(events.zipWithNext().all { it.first.first < it.second.first })
+        control.cancel()
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            api("file").download(media, ByteArrayOutputStream(), control)
+        }
+        assertTrue(paths.isEmpty())
+    }
+
+    @Test fun zoomKeepsFocusClampsPanningAndFitsAgain() {
+        val zoom = PhotoZoom()
+        zoom.zoom(3f, 25f, 30f)
+        assertEquals(-50f, zoom.x, 0f)
+        zoom.move(-200f, 300f, 100f, 200f, 100f, 50f)
+        assertEquals(-100f, zoom.x, 0f)
+        assertEquals(0f, zoom.y, 0f)
+        zoom.zoom(.5f, 0f, 0f)
+        zoom.move(0f, 0f, 100f, 200f, 100f, 50f)
+        assertEquals(1f, zoom.scale, 0f)
+        assertEquals(0f, zoom.x, 0f)
+    }
+
     @Test fun rejectOversizeBeforeNetworkAndTruncatedResponses() {
         assertThrows(ApiException::class.java) {
             api("file").download(media.put("size", MAX_DOWNLOAD + 1), ByteArrayOutputStream())

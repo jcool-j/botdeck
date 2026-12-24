@@ -30,10 +30,11 @@ internal class TelegramApi(
         if (!token.matches(Regex("[0-9]+:[A-Za-z0-9_-]+"))) throw ApiException("פורמט הטוקן אינו תקין")
     }
 
-    private fun request(method: String, timeout: Int, write: (HttpURLConnection) -> Unit): Any {
+    private fun request(method: String, timeout: Int, transfer: DownloadControl? = null, write: (HttpURLConnection) -> Unit): Any {
         try {
             val conn = open(URL("https://api.telegram.org/bot$token/$method"))
             try {
+                transfer?.watch(conn)
                 conn.requestMethod = "POST"
                 conn.instanceFollowRedirects = false
                 conn.useCaches = false
@@ -43,6 +44,7 @@ internal class TelegramApi(
                 write(conn)
                 return parse(conn)
             } finally {
+                transfer?.watch(null)
                 conn.disconnect()
             }
         } catch (_: IOException) {
@@ -51,8 +53,8 @@ internal class TelegramApi(
         }
     }
 
-    fun call(method: String, params: JSONObject = JSONObject()): Any =
-        request(method, if (method == "getUpdates") 40000 else 30000) { conn ->
+    fun call(method: String, params: JSONObject = JSONObject(), transfer: DownloadControl? = null): Any =
+        request(method, if (method == "getUpdates") 40000 else 30000, transfer) { conn ->
             val bytes = params.toString().toByteArray()
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             conn.setFixedLengthStreamingMode(bytes.size)
@@ -105,10 +107,12 @@ internal class TelegramApi(
         } as? JSONObject ?: invalid()
     }
 
-    fun download(media: JSONObject, output: java.io.OutputStream) {
+    fun download(media: JSONObject, output: java.io.OutputStream, control: DownloadControl = DownloadControl()) {
+        control.checkActive()
         checkDownloadSize(media.optLong("size"))
-        val file = callObj("getFile", JSONObject().put("file_id", media.getString("file_id")))
-        val size = file.optLong("file_size", media.optLong("size"))
+        val file = call("getFile", JSONObject().put("file_id", media.getString("file_id")), control) as? JSONObject ?: invalid()
+        control.checkActive()
+        val size = file.optLong("file_size").takeIf { it > 0 } ?: media.optLong("size")
         checkDownloadSize(size)
         val path = file.optString("file_path")
         if (path.split('/').any { it == "." || it == ".." || !it.matches(Regex("[A-Za-z0-9_.-]+")) })
@@ -116,14 +120,16 @@ internal class TelegramApi(
         try {
             val conn = open(URL("https://api.telegram.org/file/bot$token/$path"))
             try {
+                control.watch(conn)
                 conn.instanceFollowRedirects = false
                 conn.useCaches = false
                 conn.connectTimeout = 15000
                 conn.readTimeout = 30000
                 if (conn.responseCode != 200) throw ApiException("הקובץ אינו זמין להורדה")
                 checkDownloadSize(conn.contentLengthLong)
-                conn.inputStream.use { copyDownload(it, output, if (size > 0) size else conn.contentLengthLong) }
+                conn.inputStream.use { copyDownload(it, output, if (size > 0) size else conn.contentLengthLong, control) }
             } finally {
+                control.watch(null)
                 conn.disconnect()
             }
         } catch (_: IOException) {
