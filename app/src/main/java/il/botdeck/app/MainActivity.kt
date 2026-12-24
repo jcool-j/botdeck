@@ -2139,22 +2139,13 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
-    private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null, confirmed: Boolean = false) {
+    private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null, confirmed: SubmittedText? = null) {
         val text = textIn.text.toString()
         if (text.isBlank() && extra == null) return
         val owner = draft
-        if (textIn !== activeInput || textIn !is ComposerField || !textIn.isEnabled || chatSearch != null ||
+        if (isFinishing || isDestroyed || textIn !== activeInput || textIn !is ComposerField || !textIn.isEnabled || chatSearch != null ||
             owner !== textIn.owner || app.pendingSend(owner) != null) return
         val edit = owner.edit
-        val submitted = SubmittedText(text, edit?.optLong("id"))
-        if (!confirmed && owner.uncertain == submitted) {
-            val question = if (edit == null) "ייתכן שההודעה כבר נשלחה. לשלוח שוב?" else "ייתכן שהעריכה נשמרה. לנסות שוב?"
-            menu(question, listOf("ניסיון חוזר" to {
-                if (owner === draft && edit === owner.edit && textIn.text.toString() == text)
-                    sendText(bot, chat, textIn, extra, confirmed = true)
-            }))
-            return
-        }
         val params = if (edit == null) owner.parameters() else JSONObject()
             .put("chat_id", owner.chatId).put("message_id", edit.getLong("id"))
         params.put("text", text)
@@ -2172,6 +2163,21 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             params.put("entities", JSONArray(links.sortedBy { it.start }.map { it.entity() }))
         } else owner.parseMode?.let { params.put("parse_mode", it) }
         extra?.keys()?.forEach { params.put(it, extra.opt(it)) }
+        val submitted = SubmittedText(text, edit?.optLong("id"), params)
+        if (confirmed != null) {
+            if (!confirmed.sameRequest(submitted)) return
+        } else if (app.textRetries.needsConfirmation(owner.scope, submitted)) {
+            val question = if (edit == null) "ייתכן שההודעה כבר נשלחה. לשלוח שוב?" else "ייתכן שהעריכה נשמרה. לנסות שוב?"
+            val version = owner.position.version
+            var consumed = false
+            menu(question, listOf("ניסיון חוזר" to {
+                if (!consumed && owner === draft && edit === owner.edit && owner.position.version == version) {
+                    consumed = true
+                    sendText(bot, chat, textIn, extra, confirmed = submitted)
+                }
+            }))
+            return
+        }
         val attempt = TextAttempt(owner, submitted)
         if (!app.beginSend(attempt)) return
         textIn.renderDelivery?.invoke()
@@ -2184,7 +2190,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 api(bot)
             }, submit = { client ->
                 val res = client.callObj(if (edit == null) "sendMessage" else "editMessageText", params)
-                if (res.optLong("message_id") <= 0 || res.optJSONObject("chat")?.optLong("id") != owner.chatId)
+                val messageId = res.optLong("message_id")
+                if (messageId <= 0 || res.optJSONObject("chat")?.optLong("id") != owner.chatId ||
+                    (edit != null && messageId != params.getLong("message_id")))
                     throw ApiException("תשובה לא תקינה מטלגרם")
                 res
             }, save = { updates.saveMessage(bot, it, outgoing = true, sentThread = owner.threadId) })
@@ -2205,10 +2213,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (upload != null) draft.recordUpload(upload)
         if (draft !== owner) {
             // Returning to the same topic while a write is in flight creates a fresh draft.
-            if (upload == null) {
-                draft.deliveryNotice = owner.deliveryNotice
-                owner.uncertain?.let { draft.uncertain = it }
-            }
+            if (upload == null) draft.deliveryNotice = owner.deliveryNotice
             field.renderDelivery?.invoke()
             return
         }

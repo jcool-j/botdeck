@@ -68,6 +68,7 @@ internal class OfflineApp : BotDeckApp() {
     val releaseAccess = CountDownLatch(1)
     val releaseUpload = CountDownLatch(1)
     val polls = AtomicInteger()
+    val textWrites = AtomicInteger()
     val sends = AtomicInteger()
     @Volatile var offline = false
     @Volatile var sendFailure: String? = null
@@ -88,7 +89,11 @@ internal class OfflineApp : BotDeckApp() {
             }
             override fun getResponseCode() = 200
             private val body = ByteArrayOutputStream()
-            override fun getOutputStream() = body
+            override fun getOutputStream(): java.io.OutputStream {
+                if (target.path.endsWith("/sendMessage") || target.path.endsWith("/editMessageText"))
+                    textWrites.incrementAndGet()
+                return body
+            }
             override fun getInputStream(): java.io.InputStream =
                 if (target.path.endsWith("test.pdf")) fileStream() else when (target.path.substringAfterLast('/')) {
                 "getUpdates" -> {

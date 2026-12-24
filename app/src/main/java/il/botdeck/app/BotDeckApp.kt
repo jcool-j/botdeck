@@ -41,6 +41,7 @@ internal open class BotDeckApp : Application() {
     }
 
     // Only accessed on the main thread, including after a rotation or reopening a topic.
+    val textRetries = TextRetries()
     private val pending = mutableMapOf<SendScope, SendAttempt>()
     fun pendingSend(owner: Composer) = pending[owner.scope]
 
@@ -51,6 +52,7 @@ internal open class BotDeckApp : Application() {
         ui.post {
             val owner = attempt.owner
             if (!pending.remove(owner.scope, attempt)) return@post
+            textRetries.record(owner.scope, attempt.submitted, result)
             attempt.finish(result)
             listener?.onSent(owner)
         }

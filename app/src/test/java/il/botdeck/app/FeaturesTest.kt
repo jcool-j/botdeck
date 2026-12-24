@@ -1014,6 +1014,134 @@ class FeaturesTest {
         assertEquals(2, app.sends.get())
     })
 
+    @Test fun twoUnknownWritesSurviveOtherOutcomesAndRequireSeparateConfirmations() = runScreen(::conversation, {
+        openConversation()
+        app.releaseSend.countDown()
+        fun submit(text: String, outcome: String?, count: Int) {
+            app.sendFailure = outcome
+            typeQuery(text)
+            control("שלח").performClick()
+            await { app.sends.get() == count && control("שלח").isEnabled }
+        }
+        fun retry(text: String, count: Int) {
+            typeQuery(text)
+            control("שלח").performClick()
+            await { dialog()?.isShowing == true }
+            assertEquals("ניסיון חוזר", dialog().listView.getItemAtPosition(0))
+            assertEquals(count, app.textWrites.get())
+            assertEquals(text, findField().text.toString())
+        }
+        val denied = """{"ok":false,"error_code":403,"description":"private"}"""
+        submit("ראשונה", "disconnect", 1)
+        submit("שנייה", "disconnect", 2)
+        submit("נפרדת", null, 3)
+        submit("נדחתה", denied, 4)
+        retry("ראשונה", 4)
+        choose("ניסיון חוזר")
+        await { app.sends.get() == 5 && control("שלח").isEnabled }
+        // A rejected retry does not resolve the first write.
+        retry("ראשונה", 5)
+        app.sendFailure = null
+        choose("ניסיון חוזר")
+        await { findField().text.isEmpty() }
+        retry("שנייה", 6)
+        dialog().cancel()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("שנייה", findField().text.toString())
+        assertEquals(6, app.textWrites.get())
+        assertEquals(listOf("ראשונה", "שנייה", "נפרדת", "נדחתה", "ראשונה", "ראשונה"),
+            app.sentBodies.map { it.getString("text") })
+    })
+
+    @Test fun ambiguousEditsRequireConfirmationOnlyForTheirOwnTargetAndKeepDraft() = runScreen(::conversation, {
+        openConversation()
+        app.releaseSend.countDown()
+        app.sendFailure = "disconnect"
+        typeQuery("טיוטה נפרדת")
+        fun edit(id: Int) {
+            (label("הודעה $id לדוגמה").parent as ReplyCell).performLongClick()
+            await { dialog()?.isShowing == true }
+            choose("עריכה")
+            typeQuery("תיקון זהה")
+            control("שמור עריכה").performClick()
+        }
+        edit(9)
+        waitForCount("אין אישור מטלגרם. ייתכן שהעריכה נשמרה.")
+        control("בטל תשובה או עריכה").performClick()
+        edit(12)
+        await { app.sends.get() == 2 && control("שמור עריכה").isEnabled }
+        control("בטל תשובה או עריכה").performClick()
+        assertEquals("טיוטה נפרדת", findField().text.toString())
+        edit(9)
+        await { dialog()?.isShowing == true }
+        assertEquals(2, app.textWrites.get())
+        // A response for another message cannot confirm this edit.
+        app.sendFailure = """{"ok":true,"result":{"message_id":12,"chat":{"id":22},"text":"תיקון זהה"}}"""
+        choose("ניסיון חוזר")
+        await { app.sends.get() == 3 && control("שמור עריכה").isEnabled }
+        control("שמור עריכה").performClick()
+        await { dialog()?.isShowing == true }
+        assertEquals(3, app.textWrites.get())
+        app.sendFailure = """{"ok":true,"result":{"message_id":9,"chat":{"id":22},"text":"תיקון זהה"}}"""
+        choose("ניסיון חוזר")
+        await { findField().text.toString() == "טיוטה נפרדת" }
+        assertEquals(listOf(9, 12, 9, 9), app.sentBodies.map { it.getInt("message_id") })
+        assertEquals(4, app.textWrites.get())
+    })
+
+    @Test fun offscreenFailureSurvivesTopicChatAndBotChangesWithoutBlockingOtherScopes() = runScreen({ bot ->
+        mentionForum(bot)
+        conversation(bot)
+        mentionForum(app.store.saveBot(JSONObject("""{"id":8,"first_name":"שני בוטים"}"""), "8:fixture"))
+    }, {
+        try {
+            openMentionForum()
+            val text = "בדיקה חוזרת"
+            fun send() {
+                await { views().filterIsInstance<EditText>().any { it.isShown && it.isEnabled } }
+                typeQuery(text)
+                control("שלח").performClick()
+            }
+            app.sendFailure = "disconnect"
+            send()
+            await { app.sends.get() == 1 }
+            click("בחירת נושא")
+            choose("נושא ‎#10")
+            choose("מעבר נושא")
+            app.releaseSend.countDown()
+            val first = app.store.bots().single { it.getLong("id") == 7L }
+            val owner = Composer(first.getString("credential_revision"), -100, 20)
+            await { app.pendingSend(owner) == null }
+            // Use a definite rejection to leave the latest forum topic unchanged.
+            app.sendFailure = """{"ok":false,"error_code":403,"description":"private"}"""
+            send()
+            waitForCount("השליחה נדחתה. אין לבוט הרשאה לבצע את הפעולה")
+            assertEquals(10, app.sentBodies.last().getInt("message_thread_id"))
+            activity.onBackPressed()
+            click("שיחה")
+            send()
+            waitForCount("השליחה נדחתה. אין לבוט הרשאה לבצע את הפעולה")
+            assertEquals(22, app.sentBodies.last().getInt("chat_id"))
+            activity.onBackPressed()
+            activity.onBackPressed()
+            click("שני בוטים")
+            click("פורום")
+            send()
+            waitForCount("השליחה נדחתה. אין לבוט הרשאה לבצע את הפעולה")
+            assertEquals(20, app.sentBodies.last().getInt("message_thread_id"))
+            activity.onBackPressed()
+            activity.onBackPressed()
+            openMentionForum()
+            send()
+            await { dialog()?.isShowing == true }
+            assertEquals("ניסיון חוזר", dialog().listView.getItemAtPosition(0))
+            assertEquals(4, app.textWrites.get())
+            dialog().cancel()
+        } finally {
+            app.store.removeBot(8)
+        }
+    })
+
     @Test fun offlinePreflightAndRejectedWriteKeepTextWithoutLeakingServerDetails() = runScreen(::conversation, {
         openConversation()
         app.offline = true

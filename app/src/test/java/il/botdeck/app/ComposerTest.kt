@@ -23,6 +23,37 @@ class ComposerTest {
         assertTrue(savedRemotely.notice!!.contains("השמירה במכשיר נכשלה"))
     }
 
+    @Test fun unresolvedTextIsScopedAndOnlyAnExactSuccessCanResolveIt() {
+        val retries = TextRetries()
+        val scope = SendScope("a", 22, 5)
+        val unknown = TextResult(false, uncertain = true)
+        fun request(target: Long? = null, reply: Long = 0) =
+            SubmittedText("טקסט זהה", target, messageParameters(22, false, reply))
+        val plain = request()
+        val reply = request(reply = 19)
+        val edit = request(19)
+        retries.record(scope, plain, unknown)
+        assertTrue(retries.needsConfirmation(scope, request()))
+        assertFalse(retries.needsConfirmation(scope, edit))
+        assertFalse(retries.needsConfirmation(scope.copy(credential = "b"), plain))
+        assertFalse(retries.needsConfirmation(scope.copy(chat = 23), plain))
+        assertFalse(retries.needsConfirmation(scope.copy(topic = 10), plain))
+        retries.record(scope, reply, unknown)
+        retries.record(scope, edit, unknown)
+        retries.record(scope, request(20), TextResult(true))
+        retries.record(scope, request(19), TextResult(false))
+        retries.record(scope.copy(topic = 10), plain, TextResult(true))
+        assertTrue(retries.needsConfirmation(scope, request(19)))
+        assertFalse(retries.needsConfirmation(scope, request(20)))
+        retries.record(scope, request(reply = 19), TextResult(true))
+        assertTrue(retries.needsConfirmation(scope, plain))
+        retries.record(scope, request(), TextResult(true))
+        assertFalse(retries.needsConfirmation(scope, plain))
+        assertTrue(retries.needsConfirmation(scope, edit))
+        retries.record(scope, request(19), TextResult(true))
+        assertFalse(retries.needsConfirmation(scope, edit))
+    }
+
     @Test fun sendsAreScopedAndAnOlderEditCannotClearANewSession() {
         val owner = Composer("a", -22, 4)
         assertNotEquals(owner.scope, Composer("b", -22, 4).scope)
@@ -33,7 +64,7 @@ class ComposerTest {
         owner.edit = message
         owner.text = "טיוטה"
         owner.reply = JSONObject().put("id", 8)
-        val attempt = TextAttempt(owner, SubmittedText("תיקון", 9L))
+        val attempt = TextAttempt(owner, SubmittedText("תיקון", 9L, JSONObject()))
         owner.editing = FieldPosition()
         attempt.finish(TextResult(true))
         assertSame(message, owner.edit)

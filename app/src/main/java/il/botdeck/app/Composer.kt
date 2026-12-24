@@ -19,7 +19,6 @@ internal class Composer(val revision: String, val chatId: Long, val threadId: Lo
     var editing = FieldPosition()
     val position get() = if (edit == null) writing else editing
     var deliveryNotice: String? = null
-    var uncertain: SubmittedText? = null
     var chosenFile: ChosenFile? = null
     var uncertainUpload = false
 
