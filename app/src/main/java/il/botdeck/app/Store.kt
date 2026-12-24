@@ -56,7 +56,8 @@ class Store internal constructor(
     // remove its own fingerprint and can never restore a retired revision.
     internal fun claimSend(botId: Long, scope: SendScope, message: SubmittedMessage, confirmed: Boolean) =
         synchronized(this) {
-            check(isCurrentCredential(botId, scope.credential))
+            if (!isCurrentCredential(botId, scope.credential)) throw ApiException("חיבור הבוט השתנה")
+            if (message.isUpload) requireUploadChat(botId, scope)
             retryLedger.claim(scope, message, confirmed)
         }
 
@@ -130,6 +131,12 @@ class Store internal constructor(
         readList("bots").any { it.optLong("id") == botId && it.optString("credential_revision") == revision }
 
     fun isCurrent(bot: JSONObject) = isCurrentCredential(bot.optLong("id"), bot.optString("credential_revision"))
+
+    @Synchronized internal fun requireUploadChat(botId: Long, scope: SendScope) {
+        if (!isCurrentCredential(botId, scope.credential)) throw ApiException("חיבור הבוט השתנה")
+        if (chats(botId).none { it.optLong("id") == scope.chat && !it.optBoolean("bot_blocked") })
+            throw ApiException("השיחה הוסרה או שהבוט חסום")
+    }
 
     @Synchronized fun hideChat(bot: JSONObject, chatId: Long) {
         if (!isCurrent(bot)) return

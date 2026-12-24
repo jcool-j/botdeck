@@ -22,7 +22,15 @@ internal enum class ExtraType(val method: String, val kind: SendKind, val title:
 
 // Only fingerprints outlive a request. Warn even if the same content is retried with
 // different formatting or reply options, but resolve only the exact accepted request.
-internal class SubmittedMessage(payload: String, private val editId: Long?, params: JSONObject, val extra: ExtraType? = null) {
+internal class SubmittedMessage(payload: String, private val editId: Long?, params: JSONObject,
+                                val extra: ExtraType? = null, private val upload: UploadType? = null) {
+    companion object {
+        // A single warning per upload method and scope, never a file identity.
+        fun forUpload(type: UploadType) = SubmittedMessage("", null, JSONObject(), upload = type)
+    }
+
+    private val operation = extra?.method ?: upload?.method
+    val isUpload get() = upload != null
     private val content = fingerprint(payload)
     private val request = fingerprint(params.toString())
 
@@ -30,7 +38,7 @@ internal class SubmittedMessage(payload: String, private val editId: Long?, para
 
     // Scope and operation are hashed too. Only the enclosing encrypted set is persisted.
     fun contentKey(scope: SendScope): String {
-        val address = "${scope.credential}:${scope.chat}:${scope.topic}:${extra?.method}:$editId:"
+        val address = "${scope.credential}:${scope.chat}:${scope.topic}:$operation:$editId:"
         val digest = MessageDigest.getInstance("SHA-256")
         digest.update(address.toByteArray())
         return Base64.getEncoder().encodeToString(digest.digest(content))
@@ -38,7 +46,7 @@ internal class SubmittedMessage(payload: String, private val editId: Long?, para
 
     fun exactKey(scope: SendScope) = contentKey(scope) + ":" + Base64.getEncoder().encodeToString(request)
 
-    fun sameContent(other: SubmittedMessage) = extra == other.extra && editId == other.editId && content.contentEquals(other.content)
+    fun sameContent(other: SubmittedMessage) = operation == other.operation && editId == other.editId && content.contentEquals(other.content)
     fun sameRequest(other: SubmittedMessage) = sameContent(other) && request.contentEquals(other.request)
 }
 

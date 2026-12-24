@@ -81,6 +81,7 @@ internal class OfflineApp : BotDeckApp() {
     val releaseUpload = CountDownLatch(1)
     val polls = AtomicInteger()
     val textWrites = AtomicInteger()
+    val uploadWrites = AtomicInteger()
     val extraWrites = AtomicInteger()
     val extraBodies = java.util.concurrent.CopyOnWriteArrayList<Pair<String, JSONObject>>()
     @Volatile var denyMembership = false
@@ -105,6 +106,7 @@ internal class OfflineApp : BotDeckApp() {
             override fun getResponseCode() = 200
             private val body = ByteArrayOutputStream()
             override fun getOutputStream(): java.io.OutputStream {
+                if (target.path.endsWith("/sendPhoto")) uploadWrites.incrementAndGet()
                 if (target.path.endsWith("/sendMessage") || target.path.endsWith("/editMessageText"))
                     textWrites.incrementAndGet()
                 if (ExtraType.entries.any { target.path.endsWith("/" + it.method) }) extraWrites.incrementAndGet()
@@ -330,6 +332,8 @@ class MainActivityTest {
             callback.invoke(controller.get(), picker.requestCode, Activity.RESULT_OK, result)
             shadowOf(Looper.getMainLooper()).idle()
             assertTrue(app.uploads.isEmpty())
+            if (scenario == "rotate" || scenario == "inFlightSwitch")
+                awaitUi { ShadowAlertDialog.getLatestAlertDialog()?.isShowing == true }
             if (scenario == "rotate") {
                 val confirm = ShadowAlertDialog.getLatestAlertDialog()
                 assertTrue(confirm.isShowing)

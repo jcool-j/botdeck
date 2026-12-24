@@ -16,6 +16,7 @@ internal class RetryLedger(
     companion object {
         private const val NAME = "manual-retries.db"
         private const val LIMIT = 256
+        private const val FULL = "נשמרו 256 אזהרות ללא אישור בחיבור הזה. אין מקום לשליחה חדשה. האזהרות הקיימות נשמרו"
     }
 
     override fun onConfigure(db: SQLiteDatabase) {
@@ -40,6 +41,14 @@ internal class RetryLedger(
 
     fun snapshot(revision: String) = MessageRetries(read(readableDatabase, revision))
 
+    // Check before opening the content provider, then recheck atomically at claim.
+    fun uploadWarning(scope: SendScope, type: UploadType): Boolean {
+        val entries = read(readableDatabase, scope.credential)
+        val prior = SubmittedMessage.forUpload(type).exactKey(scope) in entries
+        if (!prior && entries.size >= LIMIT) throw ApiException(FULL)
+        return prior
+    }
+
     private fun change(revision: String, mutate: (MutableSet<String>) -> Boolean): Boolean {
         val db = writableDatabase
         db.beginTransaction()
@@ -47,7 +56,7 @@ internal class RetryLedger(
             val entries = read(db, revision)
             val changed = mutate(entries)
             if (changed) {
-                if (entries.size > LIMIT) throw ApiException("יש יותר מדי שליחות ללא אישור. יש לבדוק את ההודעות לפני ניסיון נוסף")
+                if (entries.size > LIMIT) throw ApiException(FULL)
                 if (entries.isEmpty()) {
                     check(db.delete("retries", "revision=?", arrayOf(revision)) == 1)
                 } else {

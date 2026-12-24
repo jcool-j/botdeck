@@ -2745,11 +2745,34 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private fun confirmFile(bot: JSONObject, chat: JSONObject, owner: Composer, file: ChosenFile) {
+        thread {
+            val warning = runCatching { store.retryLedger.uploadWarning(owner.scope, file.type) }
+            post {
+                if (owner !== draft || owner.chosenFile !== file) return@post
+                if (!store.isCurrent(bot) || app.pendingSend(owner) != null || currentChat?.optLong("id") != owner.chatId) {
+                    owner.chosenFile = null
+                    toast("ההקשר השתנה. יש לבחור את הקובץ מחדש")
+                    return@post
+                }
+                val prior = warning.getOrElse { error ->
+                    owner.chosenFile = null
+                    val detail = (error as? ApiException)?.displayMessage() ?: "לא ניתן לבדוק אזהרות כפילות במכשיר"
+                    toast("הקובץ לא נשלח. $detail")
+                    return@post
+                }
+                presentFileConfirmation(bot, chat, owner, file, prior)
+            }
+        }
+    }
+
+    private fun presentFileConfirmation(bot: JSONObject, chat: JSONObject, owner: Composer, file: ChosenFile,
+                                        prior: Boolean) {
         fun discard() {
             if (owner.chosenFile === file) owner.chosenFile = null
         }
         val target = buildString {
-            if (owner.uncertainUpload) append("ייתכן שהקובץ הקודם כבר נשלח. יש לבדוק לפני שליחה נוספת.\n\n")
+            if (prior) append("ייתכן שהעלאה קודמת מסוג זה לאותו יעד כבר נשלחה. לא נבדק אם זה אותו קובץ. " +
+                "בדקו את השיחה לפני שליחה נוספת. אם השליחה הנוספת תאושר בטלגרם, האזהרה תוסר.\n\n")
             append("בוט: ").append(bot.optString("name")).append("\nשיחה: ").append(chatTitle(chat))
             if (chat.isForum()) append("\nנושא: ").append(if (owner.threadId > 0) owner.threadId.toString() else "כללי")
             file.reply?.let { append("\nבתגובה להודעה ").append(it.optLong("id")) }
@@ -2762,7 +2785,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             .setOnDismissListener { if (fileConfirmation === it) fileConfirmation = null }
             .setNegativeButton("ביטול") { _, _ -> discard() }
             .setOnCancelListener { discard() }
-            .setPositiveButton(if (owner.uncertainUpload) "שליחה נוספת" else "שליחה") { _, _ ->
+            .setPositiveButton(if (prior) "שליחה נוספת" else "שליחה") { _, _ ->
                 if (owner.chosenFile !== file || isDestroyed || isFinishing || owner !== draft) return@setPositiveButton
                 discard()
                 if (owner.reply !== file.reply || owner.edit != null || !store.isCurrent(bot) ||
@@ -2774,17 +2797,38 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 if (!app.beginSend(attempt)) return@setPositiveButton
                 onUploadProgress(owner.scope)
                 thread {
+                    val marker = SubmittedMessage.forUpload(file.type)
+                    var created: Boolean? = null
                     val result = attempt.run(submit = {
                         val access = requireSend(bot, chat, file.type.kind)
                         checkQuote(bot, owner, access, file.parameters)
-                        sendFile(bot, file, attempt)
+                        store.requireUploadChat(bot.getLong("id"), owner.scope)
+                        sendFile(bot, file, attempt) {
+                            app.uploadChanged(attempt)
+                            created = try {
+                                store.claimSend(bot.getLong("id"), owner.scope, marker, confirmed = prior)
+                            } catch (e: ApiException) {
+                                throw e
+                            } catch (_: Exception) {
+                                throw ApiException("לא ניתן לשמור את מצב השליחה במכשיר")
+                            }
+                            store.requireUploadChat(bot.getLong("id"), owner.scope)
+                        }
                     }, save = { updates.saveMessage(bot, it, outgoing = true, sentThread = owner.threadId) })
-                    app.finishUpload(attempt, result)
+                    val finalResult = try {
+                        created?.let { store.retryLedger.finish(owner.scope, marker, it,
+                            MessageResult(result.accepted, uncertain = result.uncertain)) }
+                        result
+                    } catch (_: Exception) {
+                        result.copy(label = result.label + " לא ניתן לעדכן את אזהרת הכפילות במכשיר.")
+                    }
+                    app.finishUpload(attempt, finalResult)
                 }
             }.create().present(sheet = true)
     }
 
-    private fun sendFile(bot: JSONObject, file: ChosenFile, attempt: UploadAttempt): JSONObject {
+    private fun sendFile(bot: JSONObject, file: ChosenFile, attempt: UploadAttempt,
+                         reserve: () -> Unit): JSONObject {
         check(!attempt.cancelled)
         val type = file.type
         val uri = file.uri
@@ -2807,7 +2851,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             if (input.read() == -1) throw ApiException("הקובץ ריק")
             input.reset()
             val client = api(bot)
-            check(attempt.startWriting())
+            check(attempt.startWriting(reserve))
             app.uploadChanged(attempt)
             return client.upload(type.method, type.field, name, mime, input, file.parameters) { count, complete ->
                 attempt.progress(count, complete)

@@ -1946,21 +1946,22 @@ class FeaturesTest {
         assertEquals(20L, app.store.messages(7, -100).last().getLong("thread"))
     })
 
-    private fun choosePhoto(payload: String = "pixels") {
+    private fun choosePhoto(payload: String = "pixels"): java.io.ByteArrayInputStream {
         control(attachLabel).performClick()
         await { dialog()?.isShowing == true }
         choose("תמונה")
         val picker = shadowOf(activity).nextStartedActivityForResult
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, picker.intent.action)
         val uri = android.net.Uri.parse("content://il.botdeck.fixture/photo")
-        shadowOf(app.contentResolver).registerInputStream(uri, payload.byteInputStream())
+        val input = payload.byteInputStream()
+        shadowOf(app.contentResolver).registerInputStream(uri, input)
         val callback = MainActivity::class.java.getDeclaredMethod("onActivityResult",
             Integer.TYPE, Integer.TYPE, Intent::class.java).apply { isAccessible = true }
         val before = app.uploads.size
         repeat(2) { callback.invoke(activity, picker.requestCode, android.app.Activity.RESULT_OK, Intent().setData(uri)) }
-        shadowOf(Looper.getMainLooper()).idle()
-        assertTrue(dialog().isShowing)
+        await { dialog()?.isShowing == true && mediaLabel("שליחת תמונה") != null }
         assertEquals(before, app.uploads.size)
+        return input
     }
 
     private fun confirmPhoto() {
@@ -1975,9 +1976,10 @@ class FeaturesTest {
         drag(label("הודעה 2 לדוגמה").parent as ReplyCell, 70, 0)
         await { views().any { it.contentDescription == "בטל תשובה או עריכה" } }
         choosePhoto()
+        val oldDialog = dialog()
         controller.recreate()
         activity = controller.get()
-        assertTrue(dialog().isShowing)
+        await { dialog() !== oldDialog && dialog()?.isShowing == true }
         assertEquals(View.LAYOUT_DIRECTION_RTL, dialog().window!!.decorView.layoutDirection)
         assertEquals("שליחה", dialog().getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
         assertTrue(app.uploads.isEmpty())
@@ -1985,6 +1987,11 @@ class FeaturesTest {
         dialog().getButton(AlertDialog.BUTTON_POSITIVE).apply { performClick(); performClick() }
         waitForCount("ממתין לאישור הקובץ מטלגרם…")
         waitForCount("נקראו מהקובץ 6 בתים")
+        // The remote reply is still blocked, but a fresh process must already see the fence.
+        val scope = SendScope(app.store.bots().single().getString("credential_revision"), 22, 0)
+        RetryLedger(app, app::retryCipherForTest).use { reopened ->
+            assertTrue(reopened.uploadWarning(scope, UploadType.PHOTO))
+        }
         assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, label("ממתין לאישור הקובץ").accessibilityLiveRegion)
         controller.recreate()
         activity = controller.get()
@@ -2023,6 +2030,9 @@ class FeaturesTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(150))
         assertTrue(control(attachLabel).isEnabled)
         assertTrue(app.uploads.isEmpty())
+        assertEquals(0, app.uploadWrites.get())
+        val scope = SendScope(app.store.bots().single().getString("credential_revision"), 22, 0)
+        assertFalse(app.store.retryLedger.uploadWarning(scope, UploadType.PHOTO))
     })
 
     @Test fun offlineEmptyAndRejectedFilesNeverReportSuccessfulDelivery() = runScreen(::conversation, {
@@ -2069,12 +2079,78 @@ class FeaturesTest {
         assertTrue(app.uploads.isEmpty())
     })
 
+    @Test @Config(qualifiers = "en-rUS-w320dp-h480dp-night")
+    fun interruptedUploadWarnsBeforeReadingAndRejectionDoesNotResolveIt() = runScreen({ bot ->
+        conversation(bot)
+        val scope = SendScope(bot.getString("credential_revision"), 22, 0)
+        RetryLedger(app, app::retryCipherForTest).use { old ->
+            old.claim(scope, SubmittedMessage.forUpload(UploadType.PHOTO), false)
+        }
+        // No callback, chosen URI, pending attempt or previous composer survives.
+    }, {
+        openConversation()
+        val scope = SendScope(app.store.bots().single().getString("credential_revision"), 22, 0)
+        val unread = choosePhoto("sensitive")
+        assertEquals(View.LAYOUT_DIRECTION_RTL, dialog().window!!.decorView.layoutDirection)
+        assertTrue(mediaLabel("ייתכן שהעלאה קודמת")!!.text.contains("לא נבדק אם זה אותו קובץ"))
+        assertEquals("שליחה נוספת", dialog().getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
+        dialog().getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(9, unread.available())
+        assertEquals(0, app.uploadWrites.get())
+        assertTrue(app.store.retryLedger.uploadWarning(scope, UploadType.PHOTO))
+
+        app.uploadFailure = """{"ok":false,"error_code":403,"description":"denied"}"""
+        choosePhoto("another")
+        confirmPhoto()
+        waitForCount("הקובץ נדחה. אין לבוט הרשאה לבצע את הפעולה")
+        assertEquals(1, app.uploadWrites.get())
+        assertTrue(app.store.retryLedger.uploadWarning(scope, UploadType.PHOTO))
+        app.uploadFailure = null
+        choosePhoto()
+        assertEquals("שליחה נוספת", dialog().getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
+        confirmPhoto()
+        waitForCount("טלגרם אישרה את שליחת הקובץ")
+        assertEquals(2, app.uploadWrites.get())
+        assertFalse(app.store.retryLedger.uploadWarning(scope, UploadType.PHOTO))
+    })
+
+    @Test fun failedUploadClaimStopsBeforeMultipartAndKeepsDraft() = runScreen(::conversation, {
+        openConversation()
+        typeQuery("טיוטה")
+        choosePhoto()
+        app.failRetryStorage = true
+        confirmPhoto()
+        waitForCount("הקובץ לא נשלח. לא ניתן לשמור את מצב השליחה במכשיר")
+        app.failRetryStorage = false
+        assertEquals(0, app.uploadWrites.get())
+        assertEquals("טיוטה", findField().text.toString())
+        val scope = SendScope(app.store.bots().single().getString("credential_revision"), 22, 0)
+        assertFalse(app.store.retryLedger.uploadWarning(scope, UploadType.PHOTO))
+    })
+
+    @Test fun hiddenChatDuringFilePreflightCannotUpload() = runScreen(::conversation, {
+        openConversation()
+        choosePhoto()
+        app.holdAccess = true
+        confirmPhoto()
+        await { app.accessStarted.count == 0L }
+        app.store.hideChat(app.store.bots().single(), 22)
+        app.releaseAccess.countDown()
+        waitForCount("הקובץ לא נשלח. השיחה הוסרה או שהבוט חסום")
+        assertEquals(0, app.uploadWrites.get())
+    })
+
     @Test fun unknownFileResultRequiresExplicitSecondConfirmation() = runScreen(::conversation, {
         openConversation()
         app.uploadFailure = "disconnect"
         choosePhoto()
         confirmPhoto()
         waitForCount("אין אישור מטלגרם. ייתכן שהקובץ נשלח. בדקו לפני ניסיון חוזר.")
+        val scope = SendScope(app.store.bots().single().getString("credential_revision"), 22, 0)
+        RetryLedger(app, app::retryCipherForTest).use { reopened ->
+            assertTrue(reopened.uploadWarning(scope, UploadType.PHOTO))
+        }
         control("הסתרת מצב השליחה").performClick()
         app.uploadFailure = null
         choosePhoto()

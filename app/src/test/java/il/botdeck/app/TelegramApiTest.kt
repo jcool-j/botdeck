@@ -86,13 +86,13 @@ class TelegramApiTest {
         val draft = Composer("fixture", 22)
         val first = UploadAttempt(draft, null)
         assertTrue(first.cancel())
-        assertFalse(first.startWriting())
+        assertFalse(first.startWriting { fail("Cancelled before claim") })
         val cancelled = first.run({ error("private") }, { fail() })
         assertFalse(cancelled.uncertain)
         assertFalse(cancelled.accepted)
         assertEquals("שליחת הקובץ בוטלה", cancelled.label)
         val second = UploadAttempt(draft, null)
-        assertTrue(second.startWriting())
+        assertTrue(second.startWriting { assertFalse(second.cancel()) })
         assertFalse(second.cancel())
         val unknown = second.run({ throw IOException("private") }, { fail() })
         assertTrue(unknown.uncertain)
@@ -103,7 +103,7 @@ class TelegramApiTest {
         val draft = Composer("fixture", -100, 20)
         fun submit(response: String): UploadResult {
             val attempt = UploadAttempt(draft, null)
-            assertTrue(attempt.startWriting())
+            assertTrue(attempt.startWriting {})
             return attempt.run({ JSONObject(response) }, { error("storage") })
         }
         for (response in listOf("{}", """{"message_id":1,"chat":{"id":-101}}""",

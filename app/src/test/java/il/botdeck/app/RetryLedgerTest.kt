@@ -79,6 +79,74 @@ class RetryLedgerTest {
         }
     }
 
+    @Test fun uploadMarkerIsScopedAndCannotCollideWithAnEmptyTextOrAnExtra() {
+        val marker = SubmittedMessage.forUpload(UploadType.DOCUMENT)
+        reopen().use { db ->
+            assertTrue(db.claim(scope, marker, false))
+            assertTrue(runCatching { db.claim(scope, marker, false) }.isFailure)
+            assertFalse(db.claim(scope, marker, true))
+            db.finish(scope, marker, false, MessageResult(false))
+        }
+        reopen().use { db ->
+            assertTrue(db.uploadWarning(scope, UploadType.DOCUMENT))
+            assertFalse(db.uploadWarning(scope.copy(credential = "other"), UploadType.DOCUMENT))
+            assertFalse(db.uploadWarning(scope.copy(chat = 22), UploadType.DOCUMENT))
+            assertFalse(db.uploadWarning(scope.copy(topic = 0), UploadType.DOCUMENT))
+            for (type in UploadType.entries.filterNot { it == UploadType.DOCUMENT })
+                assertFalse(db.uploadWarning(scope, type))
+            val active = db.snapshot(scope.credential)
+            for (type in ExtraType.entries + listOf(null))
+                assertFalse(active.needsConfirmation(scope, SubmittedMessage("", null, JSONObject(), type)))
+            db.readableDatabase.rawQuery("SELECT box FROM retries", null).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                val box = cursor.getString(0)
+                assertFalse(box.contains(marker.exactKey(scope)))
+                assertEquals(marker.exactKey(scope), app.retryCipherForTest(scope.credential).decrypt(0, box))
+            }
+        }
+    }
+
+    @Test fun fullLedgerDoesNotEvictOrChargeAnExistingUploadTwice() {
+        val marker = SubmittedMessage.forUpload(UploadType.PHOTO)
+        reopen().use { db ->
+            assertTrue(db.claim(scope, marker, false))
+            for (i in 1L..255L) assertTrue(db.claim(scope, request(i), false))
+            assertTrue(db.uploadWarning(scope, UploadType.PHOTO))
+            assertFalse(db.claim(scope, marker, true))
+            val error = runCatching { db.uploadWarning(scope, UploadType.AUDIO) }.exceptionOrNull()
+            assertTrue(error is ApiException && error.displayMessage().contains("256 אזהרות"))
+            val audio = SubmittedMessage.forUpload(UploadType.AUDIO)
+            assertTrue(runCatching { db.claim(scope, audio, false) }.isFailure)
+            val snapshot = db.snapshot(scope.credential)
+            assertTrue(snapshot.needsConfirmation(scope, request(1)))
+            assertTrue(snapshot.needsConfirmation(scope, request(255)))
+            assertTrue(db.uploadWarning(scope, UploadType.PHOTO))
+            db.finish(scope, marker, false, MessageResult(true))
+            assertTrue(db.claim(scope, audio, false))
+        }
+    }
+
+    @Test fun hiddenChatKeepsItsWarningButAnOldBotRevisionCannotReclaimIt() {
+        val me = JSONObject().put("id", 7)
+        val bot = app.store.saveBot(me, "7:fixture")
+        val target = scope.copy(credential = bot.getString("credential_revision"))
+        val marker = SubmittedMessage.forUpload(UploadType.PHOTO)
+        val chat = JSONObject().put("id", target.chat).put("type", "supergroup")
+        app.store.saveChats(7, listOf(chat))
+        assertTrue(app.store.claimSend(7, target, marker, false))
+        app.store.hideChat(bot, target.chat)
+        assertTrue(runCatching { app.store.claimSend(7, target, marker, true) }.isFailure)
+        app.store.saveChats(7, listOf(chat))
+        assertTrue(app.store.retryLedger.uploadWarning(target, UploadType.PHOTO))
+        val next = target.copy(credential = app.store.saveBot(me, "7:replacement").getString("credential_revision"))
+        assertFalse(app.store.retryLedger.uploadWarning(target, UploadType.PHOTO))
+        assertFalse(app.store.retryLedger.uploadWarning(next, UploadType.PHOTO))
+        assertTrue(runCatching { app.store.claimSend(7, target, marker, true) }.isFailure)
+        assertTrue(app.store.claimSend(7, next, marker, false))
+        app.store.removeBot(7)
+        assertFalse(app.store.retryLedger.uploadWarning(next, UploadType.PHOTO))
+    }
+
     @Test fun replacingAndRemovingBotsRetiresOnlyTheirOwnClaims() {
         fun register(id: Long) = scope.copy(credential = app.store.saveBot(
             JSONObject().put("id", id), "$id:fixture").getString("credential_revision"))

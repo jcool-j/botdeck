@@ -20,12 +20,9 @@ internal class Composer(val revision: String, val chatId: Long, val threadId: Lo
     val position get() = if (edit == null) writing else editing
     var deliveryNotice: String? = null
     var chosenFile: ChosenFile? = null
-    var uncertainUpload = false
 
     fun recordUpload(result: UploadResult) {
         deliveryNotice = result.label
-        if (result.uncertain) uncertainUpload = true
-        if (result.accepted) uncertainUpload = false
     }
     // One local return point per active credential/chat/topic, never sent to Telegram.
     var returnMessageId: Long? = null
