@@ -72,21 +72,26 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private data class LocalSearchView(val messageId: Long?)
     private var localSearchView: LocalSearchView? = null
     private var draft = Composer("", 0)
-    private var activeInput: EditText? = null
+    @Volatile private var activeInput: EditText? = null
     private var chatSearch: ChatSearchPanel? = null
     private val accessByChat = mutableMapOf<Pair<Long, Long>, ChatAccess>() // UI thread only
     private fun accessKey(bot: JSONObject, chat: JSONObject) = bot.optLong("id") to chat.optLong("id")
     private fun keysTrue(json: JSONObject) = json.keys().asSequence().filter { json.optBoolean(it) }.toSet()
-    private fun loadAccess(bot: JSONObject, chat: JSONObject): ChatAccess {
+    private fun loadAccess(bot: JSONObject, chat: JSONObject, target: SendScope? = null): ChatAccess {
         val client = api(bot)
         val cid = chat.optLong("id")
         val full = client.callObj("getChat", JSONObject().put("chat_id", cid))
+        if (target != null && (full.optLong("id") != target.chat ||
+                full.optString("type") != chat.optString("type") || full.isForum() != chat.isForum() ||
+                (target.topic > 0 && !full.isForum()))) throw ApiException("הצ׳אט או הנושא השתנו")
         val kind = when (full.optString("type")) {
             "private" -> ChatKind.PRIVATE; "group" -> ChatKind.GROUP; "supergroup" -> ChatKind.SUPERGROUP
             "channel" -> ChatKind.CHANNEL; else -> ChatKind.UNKNOWN
         }
         val self = if (kind in setOf(ChatKind.PRIVATE, ChatKind.UNKNOWN)) JSONObject() else
             client.callObj("getChatMember", JSONObject().put("chat_id", cid).put("user_id", bot.optLong("id")))
+        if (target != null && kind != ChatKind.PRIVATE && self.optJSONObject("user")?.optLong("id") != bot.optLong("id"))
+            throw ApiException("לא ניתן לאמת את הרשאות הבוט")
         val role = when (self.optString("status")) {
             "creator" -> BotRole.OWNER; "administrator" -> BotRole.ADMIN; "member" -> BotRole.MEMBER
             "restricted" -> BotRole.RESTRICTED; "left", "kicked" -> BotRole.LEFT; else -> BotRole.UNKNOWN
@@ -333,6 +338,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     override fun onDestroy() {
+        activeInput = null
         closeMedia()
         fileConfirmation?.dismiss()
         fileConfirmation = null
@@ -1813,7 +1819,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val attach = iconButton("attach", "צרף או בחר אפשרות שליחה", INK, SURFACE) {
             if (field === activeInput && app.pendingSend(field.owner) == null && pendingUpload == null) {
                 withAccess(bot, chat) {
-                    if (field === activeInput && app.pendingSend(field.owner) == null) attachMenu(bot, chat, textIn, it)
+                    if (field === activeInput && app.pendingSend(field.owner) == null) attachMenu(bot, chat, field, it)
                 }
             }
         }
@@ -1855,6 +1861,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             addView(banner)
             addView(bar)
         })
+        app.takeExtraNotice(draft)?.let { draft.deliveryNotice = it }
         app.takeUploadResult(draft)?.let(draft::recordUpload)
         field.renderDelivery = {
             val pending = app.pendingSend(field.owner)
@@ -2139,7 +2146,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
-    private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null, confirmed: SubmittedText? = null) {
+    private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null, confirmed: SubmittedMessage? = null) {
         val text = textIn.text.toString()
         if (text.isBlank() && extra == null) return
         val owner = draft
@@ -2163,10 +2170,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             params.put("entities", JSONArray(links.sortedBy { it.start }.map { it.entity() }))
         } else owner.parseMode?.let { params.put("parse_mode", it) }
         extra?.keys()?.forEach { params.put(it, extra.opt(it)) }
-        val submitted = SubmittedText(text, edit?.optLong("id"), params)
+        val submitted = SubmittedMessage(text, edit?.optLong("id"), params)
         if (confirmed != null) {
             if (!confirmed.sameRequest(submitted)) return
-        } else if (app.textRetries.needsConfirmation(owner.scope, submitted)) {
+        } else if (app.messageRetries.needsConfirmation(owner.scope, submitted)) {
             val question = if (edit == null) "ייתכן שההודעה כבר נשלחה. לשלוח שוב?" else "ייתכן שהעריכה נשמרה. לנסות שוב?"
             val version = owner.position.version
             var consumed = false
@@ -2178,21 +2185,35 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }))
             return
         }
-        val attempt = TextAttempt(owner, submitted)
+        deliverMessage(bot, chat, textIn, submitted, params)
+    }
+
+    private fun deliverMessage(bot: JSONObject, chat: JSONObject, field: ComposerField,
+                               submitted: SubmittedMessage, params: JSONObject) {
+        val owner = field.owner
+        val extra = submitted.extra
+        val edit = params.has("message_id")
+        val method = extra?.method ?: if (edit) "editMessageText" else "sendMessage"
+        val attempt = MessageAttempt(owner, submitted)
         if (!app.beginSend(attempt)) return
-        textIn.renderDelivery?.invoke()
+        field.renderDelivery?.invoke()
         thread {
-            val result = textResult(edit != null, checkAccess = {
-                val access = requireSend(bot, chat, SendKind.TEXT)
+            val result = messageResult(edit, checkAccess = {
+                val access = if (extra == null) requireSend(bot, chat, SendKind.TEXT)
+                    else extraAccess(bot, owner, extra, params)
                 checkQuote(bot, owner, access, params)
-                if (access.kind == ChatKind.CHANNEL && extra?.optJSONObject("reply_markup")?.has("keyboard") == true)
+                if (access.kind == ChatKind.CHANNEL && params.optJSONObject("reply_markup")?.has("keyboard") == true)
                     throw ApiException("ערוצים אינם תומכים במקלדת תשובה")
-                api(bot)
+                val client = api(bot)
+                // A form belongs to the field that opened it, even during slow permission checks.
+                if (extra != null && field !== activeInput) throw ApiException("יעד השליחה השתנה")
+                client
             }, submit = { client ->
-                val res = client.callObj(if (edit == null) "sendMessage" else "editMessageText", params)
+                val res = client.callObj(method, params)
                 val messageId = res.optLong("message_id")
+                val topic = forumThread(res)
                 if (messageId <= 0 || res.optJSONObject("chat")?.optLong("id") != owner.chatId ||
-                    (edit != null && messageId != params.getLong("message_id")))
+                    (topic != 0L && topic != owner.threadId) || (edit && messageId != params.getLong("message_id")))
                     throw ApiException("תשובה לא תקינה מטלגרם")
                 res
             }, save = { updates.saveMessage(bot, it, outgoing = true, sentThread = owner.threadId) })
@@ -2209,6 +2230,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val bot = currentBot ?: return
         val chat = currentChat ?: return
         val field = activeInput as? ComposerField ?: return
+        app.takeExtraNotice(draft)?.let { draft.deliveryNotice = it }
         val upload = app.takeUploadResult(draft)
         if (upload != null) draft.recordUpload(upload)
         if (draft !== owner) {
@@ -2227,7 +2249,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     private var showingContext = false
 
-    private fun attachMenu(bot: JSONObject, chat: JSONObject, textIn: EditText, access: ChatAccess) {
+    private fun attachMenu(bot: JSONObject, chat: JSONObject, textIn: ComposerField, access: ChatAccess) {
         val items = mutableListOf<Pair<String, () -> Unit>>()
         fun add(kind: SendKind, label: String, run: () -> Unit) {
             if (access.canSend(kind)) items.add(label to run)
@@ -2237,11 +2259,28 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 if (textIn === activeInput) pickFile(type)
             }
         }
-        add(SendKind.OTHER, "מדבקה לפי מזהה קובץ") { stickerDialog(bot, chat) }
-        add(SendKind.POLL, "סקר") { pollDialog(bot, chat) }
-        add(SendKind.OTHER, "קובייה / משחק") { diceMenu(bot, chat) }
-        add(SendKind.TEXT, "מיקום") { locationDialog(bot, chat) }
-        add(SendKind.TEXT, "איש קשר") { contactDialog(bot, chat) }
+        val reply = textIn.owner.reply
+        var opened = false
+        fun extra(type: ExtraType, open: ((JSONObject) -> Unit) -> Unit) {
+            add(type.kind, type.title) {
+                if (!opened && textIn === activeInput && textIn.owner === draft && draft.reply === reply &&
+                    draft.edit == null && app.pendingSend(draft) == null) {
+                    opened = true
+                    var submitted = false
+                    open { fields ->
+                        if (!submitted) {
+                            submitted = true
+                            sendExtra(bot, chat, textIn, reply, type, fields)
+                        }
+                    }
+                }
+            }
+        }
+        extra(ExtraType.STICKER, ::stickerDialog)
+        extra(ExtraType.POLL, ::pollDialog)
+        extra(ExtraType.DICE, ::diceMenu)
+        extra(ExtraType.LOCATION, ::locationDialog)
+        extra(ExtraType.CONTACT, ::contactDialog)
         add(SendKind.TEXT, "כפתורים צמודים להודעה") { inlineDialog(bot, chat, textIn) }
         if (access.kind != ChatKind.CHANNEL) add(SendKind.TEXT, "מקלדת תשובה") { replyKeyboardDialog(bot, chat, textIn) }
         add(SendKind.TEXT, "עיצוב טקסט: ${when (draft.parseMode) { "HTML" -> "תגיות"; "MarkdownV2" -> "סימנים"; else -> "רגיל" }}") {
@@ -2986,22 +3025,56 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     // ---------- compose extras ----------
-    private fun sendExtra(bot: JSONObject, chat: JSONObject, kind: SendKind, method: String, fields: JSONObject) {
-        val owner = draft
-        if (owner.chatId != chat.optLong("id") || owner.revision != bot.optString("credential_revision")) return
-        val reply = owner.reply
-        val params = owner.parameters()
-        fields.keys().forEach { params.put(it, fields.get(it)) }
-        bgTask {
-            requireSend(bot, chat, kind)
-            val res = api(bot).callObj(method, params)
-            updates.saveMessage(bot, res, outgoing = true, sentThread = owner.threadId)
-            app.finishAttachment(owner, reply)
-            null
+    private fun extraAccess(bot: JSONObject, owner: Composer, type: ExtraType, params: JSONObject): ChatAccess {
+        val id = bot.getLong("id")
+        fun currentChat() = store.chats(id).firstOrNull { it.optLong("id") == owner.chatId }
+            ?: throw ApiException("הצ׳אט אינו זמין עוד")
+        val chat = currentChat()
+        val access = loadAccess(bot, chat, owner.scope)
+        val current = currentChat()
+        if (!access.canSend(type.kind) || current.optBoolean("bot_blocked"))
+            throw ApiException("לבוט אין הרשאת שליחה מתאימה בצ׳אט")
+        if (chat.optString("type") != current.optString("type") || chat.isForum() != current.isForum())
+            throw ApiException("יעד השליחה השתנה")
+        val reply = params.optJSONObject("reply_parameters")
+        if (owner.threadId > 0 || reply != null) {
+            val messages = store.messages(id, owner.chatId)
+            if (owner.threadId > 0 && messages.none { it.optLong("thread") == owner.threadId })
+                throw ApiException("הנושא אינו זמין עוד")
+            if (reply != null && !reply.has("quote") && messages.none {
+                    it.optLong("thread") == owner.threadId && it.optLong("id") == reply.optLong("message_id")
+                }) throw ApiException("הודעת המקור אינה זמינה עוד")
         }
+        return access
     }
 
-    private fun pollDialog(bot: JSONObject, chat: JSONObject) {
+    private fun sendExtra(bot: JSONObject, chat: JSONObject, field: ComposerField, reply: JSONObject?,
+                          type: ExtraType, fields: JSONObject) {
+        val owner = field.owner
+        fun current() = !isFinishing && !isDestroyed && field === activeInput && owner === draft &&
+            owner.reply === reply && owner.edit == null && chatSearch == null &&
+            owner.chatId == chat.optLong("id") && owner.revision == bot.optString("credential_revision") &&
+            store.isCurrent(bot) && app.pendingSend(owner) == null
+        if (!current()) {
+            toast("ההודעה לא נשלחה. היעד או מצב השליחה השתנו")
+            return
+        }
+        val params = owner.parameters()
+        fields.keys().forEach { params.put(it, fields.get(it)) }
+        val submitted = SubmittedMessage(fields.toString(), null, params, type)
+        if (app.messageRetries.needsConfirmation(owner.scope, submitted)) {
+            var consumed = false
+            menu("ייתכן שההודעה כבר נשלחה. לשלוח שוב?", listOf("ניסיון חוזר" to {
+                if (!consumed) {
+                    consumed = true
+                    if (current()) deliverMessage(bot, chat, field, submitted, params)
+                    else toast("ההודעה לא נשלחה. היעד או מצב השליחה השתנו")
+                }
+            }))
+        } else deliverMessage(bot, chat, field, submitted, params)
+    }
+
+    private fun pollDialog(submit: (JSONObject) -> Unit) {
         val q = input("שאלת הסקר")
         val opts = input("אפשרויות, אחת בכל שורה", multi = true)
         val anon = CheckBox(this).apply { text = "אנונימי"; isChecked = true }
@@ -3018,45 +3091,45 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 .put("is_anonymous", anon.isChecked)
                 .put("allows_multiple_answers", multi.isChecked)
             if (quiz.isChecked) params.put("type", "quiz").put("correct_option_ids", JSONArray(listOf(0)))
-            sendExtra(bot, chat, SendKind.POLL, "sendPoll", params)
+            submit(params)
         }
     }
 
-    private fun diceMenu(bot: JSONObject, chat: JSONObject) {
+    private fun diceMenu(submit: (JSONObject) -> Unit) {
         menu("שלח", listOf("קובייה", "קליעה למטרה", "כדורסל", "כדורגל", "באולינג", "מכונת מזל")
             .zip(listOf("🎲", "🎯", "🏀", "⚽", "🎳", "🎰")).map { (label, emoji) ->
-            "$emoji $label" to { sendExtra(bot, chat, SendKind.OTHER, "sendDice", JSONObject().put("emoji", emoji)) }
+            "$emoji $label" to { submit(JSONObject().put("emoji", emoji)) }
         })
     }
 
-    private fun locationDialog(bot: JSONObject, chat: JSONObject) {
+    private fun locationDialog(submit: (JSONObject) -> Unit) {
         val numeric = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
         val lat = input("קו רוחב, למשל 31.7767", type = numeric)
         val lon = input("קו אורך, למשל 35.2345", type = numeric)
         dialog("שליחת מיקום", form(lat, lon), "שלח") {
             val latitude = coordinate(lat.text.toString(), 90.0) ?: throw ApiException("קו רוחב חייב להיות בין ‎-90 ל־90")
             val longitude = coordinate(lon.text.toString(), 180.0) ?: throw ApiException("קו אורך חייב להיות בין ‎-180 ל־180")
-            sendExtra(bot, chat, SendKind.TEXT, "sendLocation", JSONObject()
+            submit(JSONObject()
                 .put("latitude", latitude).put("longitude", longitude))
         }
     }
 
-    private fun contactDialog(bot: JSONObject, chat: JSONObject) {
+    private fun contactDialog(submit: (JSONObject) -> Unit) {
         val phone = input("מספר טלפון", type = InputType.TYPE_CLASS_PHONE)
         val name = input("שם פרטי")
         dialog("שליחת איש קשר", form(phone, name), "שלח") {
             if (phone.text.isBlank() || name.text.isBlank()) throw ApiException("יש להזין שם ומספר טלפון")
-            sendExtra(bot, chat, SendKind.TEXT, "sendContact", JSONObject()
+            submit(JSONObject()
                 .put("phone_number", phone.text.toString().trim()).put("first_name", name.text.toString().trim()))
         }
     }
 
-    private fun stickerDialog(bot: JSONObject, chat: JSONObject) {
+    private fun stickerDialog(submit: (JSONObject) -> Unit) {
         val fid = input("מזהה קובץ המדבקה")
         dialog("שליחת מדבקה", form(fid), "שלח") {
             val id = fid.text.toString().trim()
             if (!id.matches(Regex("[A-Za-z0-9_-]+"))) throw ApiException("יש להזין מזהה מדבקה תקין")
-            sendExtra(bot, chat, SendKind.OTHER, "sendSticker", JSONObject().put("sticker", id))
+            submit(JSONObject().put("sticker", id))
         }
     }
 

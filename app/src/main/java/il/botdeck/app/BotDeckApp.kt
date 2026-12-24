@@ -41,24 +41,30 @@ internal open class BotDeckApp : Application() {
     }
 
     // Only accessed on the main thread, including after a rotation or reopening a topic.
-    val textRetries = TextRetries()
+    val messageRetries = MessageRetries()
     private val pending = mutableMapOf<SendScope, SendAttempt>()
     fun pendingSend(owner: Composer) = pending[owner.scope]
 
     fun beginSend(attempt: SendAttempt): Boolean =
         pending.putIfAbsent(attempt.owner.scope, attempt) == null
 
-    fun finishSend(attempt: TextAttempt, result: TextResult) {
+    fun finishSend(attempt: MessageAttempt, result: MessageResult) {
         ui.post {
             val owner = attempt.owner
             if (!pending.remove(owner.scope, attempt)) return@post
-            textRetries.record(owner.scope, attempt.submitted, result)
+            messageRetries.record(owner.scope, attempt.submitted, result)
             attempt.finish(result)
+            if (attempt.submitted.extra != null) owner.deliveryNotice?.let {
+                extraNotices[owner.scope] = it
+                if (extraNotices.size > 32) extraNotices.remove(extraNotices.keys.first())
+            }
             listener?.onSent(owner)
         }
     }
 
     // Short-lived, bounded feedback for a topic reopened after completion. No file references.
+    private val extraNotices = linkedMapOf<SendScope, String>()
+    fun takeExtraNotice(owner: Composer) = extraNotices.remove(owner.scope)
     private val unseen = linkedMapOf<SendScope, UploadResult>()
     fun takeUploadResult(owner: Composer) = unseen.remove(owner.scope)
 
@@ -76,15 +82,6 @@ internal open class BotDeckApp : Application() {
             unseen[owner.scope] = result
             if (unseen.size > 32) unseen.remove(unseen.keys.first())
             listener?.onSent(owner)
-        }
-    }
-
-    fun finishAttachment(owner: Composer, reply: org.json.JSONObject?) {
-        ui.post {
-            if (reply != null && owner.reply === reply) {
-                owner.reply = null
-                listener?.onSent(owner)
-            }
         }
     }
 

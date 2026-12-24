@@ -69,6 +69,9 @@ internal class OfflineApp : BotDeckApp() {
     val releaseUpload = CountDownLatch(1)
     val polls = AtomicInteger()
     val textWrites = AtomicInteger()
+    val extraWrites = AtomicInteger()
+    val extraBodies = java.util.concurrent.CopyOnWriteArrayList<Pair<String, JSONObject>>()
+    @Volatile var denyMembership = false
     val sends = AtomicInteger()
     @Volatile var offline = false
     @Volatile var sendFailure: String? = null
@@ -92,6 +95,7 @@ internal class OfflineApp : BotDeckApp() {
             override fun getOutputStream(): java.io.OutputStream {
                 if (target.path.endsWith("/sendMessage") || target.path.endsWith("/editMessageText"))
                     textWrites.incrementAndGet()
+                if (ExtraType.entries.any { target.path.endsWith("/" + it.method) }) extraWrites.incrementAndGet()
                 return body
             }
             override fun getInputStream(): java.io.InputStream =
@@ -119,7 +123,8 @@ internal class OfflineApp : BotDeckApp() {
                     """{"ok":true,"result":[{"status":"administrator","user":{"id":80,"first_name":"מנהל","username":"TeamAdmin"}},
                         {"status":"administrator","is_anonymous":true,"user":{"id":81,"first_name":"מוסתר"}}]}"""
                 }
-                "getChatMember" -> if (!moderation) """{"ok":true,"result":{"status":"member"}}"""
+                "getChatMember" -> if (denyMembership) """{"ok":true,"result":{"status":"left","user":{"id":7}}}"""
+                else if (!moderation) """{"ok":true,"result":{"status":"member","user":{"id":7}}}"""
                 else if (JSONObject(body.toString("UTF-8")).getLong("user_id") == 7L)
                     """{"ok":true,"result":{"status":"administrator","can_restrict_members":$restrictRight,"user":{"id":7,"is_bot":true,"first_name":"Fixture"}}}"""
                 else {
@@ -142,6 +147,16 @@ internal class OfflineApp : BotDeckApp() {
                     uploadFailure ?: if (multipart.contains("name=\"chat_id\"\r\n\r\n-100\r\n"))
                         """{"ok":true,"result":{"message_id":56,"chat":{"id":-100,"type":"supergroup","is_forum":true},"photo":[]}}"""
                     else """{"ok":true,"result":{"message_id":6,"chat":{"id":22},"photo":[]}}"""
+                }
+                "sendPoll", "sendDice", "sendLocation", "sendContact", "sendSticker" -> {
+                    val params = JSONObject(body.toString("UTF-8"))
+                    extraBodies.add(target.path.substringAfterLast('/') to params)
+                    releaseSend.await(10, TimeUnit.SECONDS)
+                    if (sendFailure == "disconnect") throw java.io.IOException("private")
+                    sendFailure ?: if (params.optLong("chat_id") == -100L)
+                        """{"ok":true,"result":{"message_id":65,"chat":{"id":-100,"type":"supergroup","is_forum":true},
+                            "message_thread_id":20,"is_topic_message":true,"dice":{"emoji":"🎲","value":4}}}"""
+                    else """{"ok":true,"result":{"message_id":65,"chat":{"id":22,"type":"private"}}}"""
                 }
                 "sendMessage", "editMessageText" -> {
                     val params = JSONObject(body.toString("UTF-8"))

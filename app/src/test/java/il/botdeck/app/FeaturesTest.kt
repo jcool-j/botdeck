@@ -1198,6 +1198,175 @@ class FeaturesTest {
 
     private val attachLabel = "צרף או בחר אפשרות שליחה"
 
+    private fun extraForm(type: ExtraType): () -> Unit {
+        control(attachLabel).performClick()
+        await { dialog()?.isShowing == true }
+        choose(type.title)
+        val form = dialog()
+        assertTrue(form.isShowing)
+        assertEquals(View.LAYOUT_DIRECTION_RTL, form.window!!.decorView.layoutDirection)
+        val values = when (type) {
+            ExtraType.POLL -> listOf("שאלה לדוגמה", "כן\nלא")
+            ExtraType.STICKER -> listOf("fixture_sticker")
+            ExtraType.CONTACT -> listOf("000000000", "דוגמה")
+            ExtraType.LOCATION -> listOf("0.1", "-0.2")
+            ExtraType.DICE -> {
+                val list = form.listView
+                assertEquals("🎲 קובייה", list.getItemAtPosition(0))
+                return { list.performItemClick(list.adapter.getView(0, null, list), 0, list.getItemIdAtPosition(0)) }
+            }
+        }
+        val fields = form.window!!.decorView.tree().filterIsInstance<EditText>().toList()
+        assertEquals(values.size, fields.size)
+        fields.zip(values).forEach { (field, value) -> field.setText(value) }
+        return { form.getButton(AlertDialog.BUTTON_POSITIVE).performClick() }
+    }
+
+    private fun exerciseExtra(type: ExtraType) = runScreen(::conversation, {
+        selectQuote()
+        typeQuery("טיוטה")
+        val protectedSend = extraForm(type)
+        app.protectChat = true
+        protectedSend()
+        waitForCount("ההודעה לא נשלחה. הציטוט מוגן או שהמקור השתנה. יש לבטל את הציטוט")
+        assertEquals(0, app.extraWrites.get())
+        assertTrue(label("תגובה: לדוגמה").isShown)
+        assertEquals("טיוטה", findField().text.toString())
+
+        app.protectChat = false
+        app.sendFailure = "disconnect"
+        val submit = extraForm(type)
+        repeat(2) { submit() }
+        waitForCount("ממתין לאישור השליחה…")
+        await { app.extraBodies.size == 1 }
+        assertFalse(control(attachLabel).isEnabled)
+        assertFalse(control("שלח").isEnabled)
+        control("שלח").performClick()
+        assertEquals(0, app.textWrites.get())
+        assertEquals(1, app.extraWrites.get())
+        val (method, params) = app.extraBodies.single()
+        assertEquals(type.method, method)
+        assertEquals(22, params.getInt("chat_id"))
+        assertEquals("לדוגמה", params.getJSONObject("reply_parameters").getString("quote"))
+        assertEquals(2, params.getJSONObject("reply_parameters").getInt("message_id"))
+        assertFalse(params.has("text"))
+        app.releaseSend.countDown()
+        waitForCount("אין אישור מטלגרם. ייתכן שההודעה נשלחה.")
+
+        fun retry(before: Int, outcome: String?) {
+            app.sendFailure = outcome
+            extraForm(type).invoke()
+            await { dialog()?.isShowing == true }
+            assertEquals("ניסיון חוזר", dialog().listView.getItemAtPosition(0))
+            assertEquals(before, app.extraWrites.get())
+            choose("ניסיון חוזר")
+        }
+        retry(1, """{"ok":false,"error_code":403,"description":"private"}""")
+        waitForCount("השליחה נדחתה. אין לבוט הרשאה לבצע את הפעולה")
+        assertEquals("טיוטה", findField().text.toString())
+        assertTrue(label("תגובה: לדוגמה").isShown)
+        retry(2, null)
+        waitForCount("טלגרם אישרה את השליחה")
+        assertEquals(3, app.extraWrites.get())
+        assertEquals(3, app.extraBodies.size)
+        assertEquals(1, app.store.messages(7, 22).count { it.optLong("id") == 65L })
+        assertEquals("טיוטה", findField().text.toString())
+        assertFalse(views().any { it.contentDescription == "בטל תשובה או עריכה" })
+
+        val stale = extraForm(type)
+        activity.onBackPressed()
+        stale()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(3, app.extraWrites.get())
+        assertTrue(app.uploads.isEmpty())
+    })
+
+    @Test fun pollUsesCheckedDelivery() = exerciseExtra(ExtraType.POLL)
+    @Test fun diceUsesCheckedDelivery() = exerciseExtra(ExtraType.DICE)
+    @Test fun contactUsesCheckedDelivery() = exerciseExtra(ExtraType.CONTACT)
+    @Test fun locationUsesCheckedDelivery() = exerciseExtra(ExtraType.LOCATION)
+    @Test fun stickerUsesCheckedDelivery() = exerciseExtra(ExtraType.STICKER)
+
+    @Test fun replacedBotStopsAnExtraRetryAtConfirmation() = runScreen(::conversation, {
+        openConversation()
+        app.sendFailure = "disconnect"
+        app.releaseSend.countDown()
+        extraForm(ExtraType.STICKER).invoke()
+        waitForCount("אין אישור מטלגרם. ייתכן שההודעה נשלחה.")
+        extraForm(ExtraType.STICKER).invoke()
+        await { dialog()?.isShowing == true }
+        app.store.saveBot(JSONObject("""{"id":7,"first_name":"Replaced"}"""), "7:replacement")
+        choose("ניסיון חוזר")
+        assertEquals("ההודעה לא נשלחה. היעד או מצב השליחה השתנו", ShadowToast.getTextOfLatestToast()?.toString())
+        assertEquals(1, app.extraWrites.get())
+    })
+
+    @Test fun mismatchedExtraResponseIsUncertainAndNeverSaved() = runScreen(::mentionForum, {
+        openMentionForum()
+        app.sendFailure = """{"ok":true,"result":{"message_id":65,"chat":{"id":-100,"type":"supergroup"},
+            "is_topic_message":true,"message_thread_id":10}}"""
+        app.releaseSend.countDown()
+        extraForm(ExtraType.POLL).invoke()
+        waitForCount("אין אישור מטלגרם. ייתכן שההודעה נשלחה.")
+        assertEquals(1, app.extraWrites.get())
+        assertFalse(app.store.messages(7, -100).any { it.optLong("id") == 65L })
+    })
+
+    @Test fun removedSourceBlocksExtraBeforeWriting() = runScreen(::conversation, {
+        selectQuote()
+        val submit = extraForm(ExtraType.LOCATION)
+        app.store.deleteMessage(app.store.bots().single(), 22, 2)
+        submit()
+        waitForCount("ההודעה לא נשלחה. הציטוט מוגן או שהמקור השתנה. יש לבטל את הציטוט")
+        assertEquals(0, app.extraWrites.get())
+    })
+
+    @Test fun revokedMembershipAndTopicChangeDuringExtraPreflightPreventWriting() = runScreen(::mentionForum, {
+        openMentionForum()
+        val denied = extraForm(ExtraType.POLL)
+        app.denyMembership = true
+        denied()
+        waitForCount("ההודעה לא נשלחה. לבוט אין הרשאת שליחה מתאימה בצ׳אט")
+        assertEquals(0, app.extraWrites.get())
+        app.denyMembership = false
+        val send = extraForm(ExtraType.CONTACT)
+        app.holdAccess = true
+        send()
+        await { app.accessStarted.count == 0L }
+        click("בחירת נושא")
+        choose("נושא ‎#10")
+        app.releaseAccess.countDown()
+        val owner = Composer(app.store.bots().single().getString("credential_revision"), -100, 20)
+        await { app.pendingSend(owner) == null }
+        assertEquals(0, app.extraWrites.get())
+        assertTrue(control(attachLabel).isEnabled)
+    })
+
+    @Test fun uncertainExtraCompletesOffscreenAndRequiresConfirmationBackInOriginalTopic() = runScreen(::mentionForum, {
+        openMentionForum()
+        app.sendFailure = "disconnect"
+        extraForm(ExtraType.DICE).invoke()
+        await { app.extraBodies.size == 1 }
+        assertEquals(20, app.extraBodies.single().second.getInt("message_thread_id"))
+        click("בחירת נושא")
+        choose("נושא ‎#10")
+        app.releaseSend.countDown()
+        val owner = Composer(app.store.bots().single().getString("credential_revision"), -100, 20)
+        await { app.pendingSend(owner) == null }
+        assertFalse(views().filterIsInstance<TextView>().any { it.isShown && it.text.startsWith("אין אישור") })
+        click("בחירת נושא")
+        choose("נושא ‎#20")
+        waitForCount("אין אישור מטלגרם. ייתכן שההודעה נשלחה.")
+        extraForm(ExtraType.DICE).invoke()
+        await { dialog()?.isShowing == true }
+        assertEquals(1, app.extraWrites.get())
+        app.sendFailure = null
+        choose("ניסיון חוזר")
+        waitForCount("טלגרם אישרה את השליחה")
+        assertEquals(2, app.extraWrites.get())
+        assertEquals(20L, app.store.messages(7, -100).last().getLong("thread"))
+    })
+
     private fun choosePhoto(payload: String = "pixels") {
         control(attachLabel).performClick()
         await { dialog()?.isShowing == true }
