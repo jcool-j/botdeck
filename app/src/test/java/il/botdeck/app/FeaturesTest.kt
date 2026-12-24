@@ -155,7 +155,7 @@ class FeaturesTest {
         assertTrue(views().first { it.contentDescription == "חזרה לתחתית השיחה" }.isShown)
     })
 
-    @Test fun longPressQuoteSelectionSendsOnlyTheChosenWords() = runScreen(::conversation, {
+    private fun selectQuote() {
         openConversation()
         (label("הודעה 2 לדוגמה").parent as View).performLongClick()
         await { dialog()?.isShowing == true }
@@ -166,6 +166,10 @@ class FeaturesTest {
         form.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
         await { views().filterIsInstance<EditText>().single().isEnabled }
         assertTrue(label("תגובה: לדוגמה").isShown)
+    }
+
+    @Test fun longPressQuoteSelectionSendsOnlyTheChosenWords() = runScreen(::conversation, {
+        selectQuote()
         views().filterIsInstance<EditText>().single().setText("תשובה")
         app.releaseSend.countDown()
         views().first { it.contentDescription == "שלח" }.performClick()
@@ -1065,6 +1069,31 @@ class FeaturesTest {
         waitForCount("הקובץ נדחה. אין לבוט הרשאה לבצע את הפעולה")
         assertEquals(1, app.uploads.size)
         assertFalse(views().filterIsInstance<TextView>().any { it.text.contains("private") })
+    })
+
+    @Test fun protectionEnabledAfterSelectionStopsFileAndTextQuotes() = runScreen(::conversation, {
+        selectQuote()
+        typeQuery("טיוטה")
+        choosePhoto("")
+        app.protectChat = true
+        confirmPhoto()
+        val reason = "הציטוט מוגן או שהמקור השתנה. יש לבטל את הציטוט"
+        waitForCount("הקובץ לא נשלח. $reason")
+        control("שלח").performClick()
+        waitForCount("ההודעה לא נשלחה. $reason")
+        assertTrue(app.uploads.isEmpty())
+        assertTrue(app.sentBodies.isEmpty())
+        assertEquals("טיוטה", findField().text.toString())
+        assertTrue(label("תגובה: לדוגמה").isShown)
+    })
+
+    @Test fun removingQuotedSourceDuringConfirmationBlocksAttachment() = runScreen(::conversation, {
+        selectQuote()
+        choosePhoto()
+        app.store.deleteMessage(app.store.bots().single(), 22, 2)
+        confirmPhoto()
+        waitForCount("הקובץ לא נשלח. הציטוט מוגן או שהמקור השתנה. יש לבטל את הציטוט")
+        assertTrue(app.uploads.isEmpty())
     })
 
     @Test fun unknownFileResultRequiresExplicitSecondConfirmation() = runScreen(::conversation, {

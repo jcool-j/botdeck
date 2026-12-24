@@ -108,6 +108,22 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun requireSend(bot: JSONObject, chat: JSONObject, kind: SendKind): ChatAccess = accessNow(bot, chat).also {
         if (!it.canSend(kind)) throw ApiException("לבוט אין הרשאת שליחה מתאימה בצ'אט")
     }
+    // A quote may outlive a change of permissions or local history while the picker is open.
+    // Plain replies carry only an ID and remain available for protected messages.
+    private fun checkQuote(bot: JSONObject, owner: Composer, access: ChatAccess, params: JSONObject) {
+        val reply = params.optJSONObject("reply_parameters") ?: return
+        if (!reply.has("quote")) return
+        val denied = "הציטוט מוגן או שהמקור השתנה. יש לבטל את הציטוט"
+        if (access.protectedChat || !store.isCurrent(bot)) throw ApiException(denied)
+        val source = store.messages(bot.getLong("id"), owner.chatId).firstOrNull {
+            it.optLong("id") == reply.optLong("message_id") && it.optLong("thread") == owner.threadId
+        }
+        if (source == null || source.optBoolean("protected") ||
+            !source.quotableText().startsWith(reply.getString("quote"), reply.getInt("quote_position"))) {
+            throw ApiException(denied)
+        }
+    }
+
     private fun withAccess(bot: JSONObject, chat: JSONObject, show: (ChatAccess) -> Unit) {
         val owner = draft
         val screenBot = currentBot?.optLong("id")
@@ -2036,6 +2052,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         thread {
             val result = textResult(edit != null, checkAccess = {
                 val access = requireSend(bot, chat, SendKind.TEXT)
+                checkQuote(bot, owner, access, params)
                 if (access.kind == ChatKind.CHANNEL && extra?.optJSONObject("reply_markup")?.has("keyboard") == true)
                     throw ApiException("ערוצים אינם תומכים במקלדת תשובה")
                 api(bot)
@@ -2388,7 +2405,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 onUploadProgress(owner.scope)
                 thread {
                     val result = attempt.run(submit = {
-                        requireSend(bot, chat, file.type.kind)
+                        val access = requireSend(bot, chat, file.type.kind)
+                        checkQuote(bot, owner, access, file.parameters)
                         sendFile(bot, file, attempt)
                     }, save = { updates.saveMessage(bot, it, outgoing = true, sentThread = owner.threadId) })
                     app.finishUpload(attempt, result)
