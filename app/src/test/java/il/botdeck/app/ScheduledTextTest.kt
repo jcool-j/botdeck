@@ -162,6 +162,7 @@ class ScheduledTextTest {
     @Test fun lateAfterCheckAndLateAtBootBothExpire() {
         duringCheck { time += MAX_DELAY_MS + 1 }
         assertEquals(ScheduleState.MISSED, queue.lookup(7, scope)!!.state)
+        assertEquals(text, queue.lookup(7, scope)!!.text)
         val id = queue.schedule(7, scope.copy(chat = -100), text, time + 60_000)
         time += 60_001 + MAX_DELAY_MS
         queue.deliver(id)
@@ -177,6 +178,7 @@ class ScheduledTextTest {
         app.offline = false
         queue.deliver(id)
         assertEquals(ScheduleState.BLOCKED, queue.lookup(7, scope)!!.state)
+        assertEquals(text, queue.lookup(7, scope)!!.text)
         assertEquals(0, app.textWrites.get())
     }
 
@@ -189,6 +191,7 @@ class ScheduledTextTest {
         queue.deliver(id)
         assertEquals(1, app.textWrites.get())
         assertEquals(ScheduleState.REJECTED, queue.lookup(7, scope)!!.state)
+        assertEquals(text, queue.lookup(7, scope)!!.text)
     }
 
     @Test fun durableFenceSurvivesOverlappingWorkerLostReplyAndReopen() {
@@ -209,5 +212,6 @@ class ScheduledTextTest {
         queue.deliver(id)
         assertEquals(1, app.textWrites.get())
         assertEquals(ScheduleState.UNCERTAIN, queue.lookup(7, scope)!!.state)
+        assertEquals(text, queue.lookup(7, scope)!!.text)
     }
 }

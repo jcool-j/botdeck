@@ -2230,14 +2230,37 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 }
                 val waiting = item.state == ScheduleState.WAITING
                 val info = form(tv(target), tv("‎${clock.display(item.due)} · $title", 16f, INK, true))
-                if (waiting) {
-                    info.addView(tv(item.text))
-                    info.addView(tv(note, 14f, MUTED))
-                }
+                if (item.text.isNotBlank()) info.addView(tv(item.text))
+                if (waiting) info.addView(tv(note, 14f, MUTED))
+                val recoverable = item.state in setOf(ScheduleState.MISSED, ScheduleState.BLOCKED, ScheduleState.REJECTED)
+                    && item.text.isNotBlank()
+                if (item.state == ScheduleState.UNCERTAIN && item.text.isNotBlank())
+                    info.addView(tv("הטקסט נשמר לעיון. לפני שליחה נוספת יש לוודא שההודעה לא הגיעה.", 14f, MUTED))
                 val panel = AlertDialog.Builder(this).setCustomTitle(menuTitle("הודעה מתוזמנת"))
                     .setView(ScrollView(this).apply { addView(info) }).setNegativeButton("סגור", null).create()
                 panel.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
                 if (waiting) info.addView(btn("עריכת תזמון", false) { panel.dismiss(); edit(item) })
+                if (recoverable) info.addView(btn("שחזר טקסט לטיוטה", false) {
+                    val field = activeInput
+                    fun canRestore() = current() && field != null && field === activeInput &&
+                        field.text.isEmpty() && owner.edit == null && owner.reply == null &&
+                        owner.mentions.isEmpty() && owner.parseMode == null && !owner.silent &&
+                        owner.chosenFile == null && app.pendingSend(owner) == null
+                    if (!canRestore()) {
+                        toast("יש לפתוח טיוטה ריקה באותה שיחה כדי לשחזר את הטקסט")
+                    } else bgTask {
+                        val fresh = app.schedules.lookup(botId, scope)
+                        post {
+                            if (canRestore() && fresh != null && fresh.id == item.id && fresh.state == item.state &&
+                                fresh.text == item.text) {
+                                field?.setText(fresh.text)
+                                panel.dismiss()
+                                toast("הטקסט שוחזר לטיוטה. לא נשלחה הודעה.")
+                            } else if (current()) toast("הטיוטה או התזמון השתנו. יש לפתוח שוב את התוצאה.")
+                        }
+                        null
+                    }
+                })
                 info.addView(btn(if (waiting) "ביטול תזמון" else "הסרת התוצאה מהרשימה", false) {
                     panel.dismiss()
                     if (current()) bgTask {

@@ -1294,6 +1294,34 @@ class FeaturesTest {
             assertEquals(0, app.textWrites.get())
         })
 
+    @Test fun missedScheduledTextCanBeRestoredWithoutOverwritingOrSending() = runScreen(::conversation, {
+        openConversation()
+        val scope = SendScope(app.store.bots().single().getString("credential_revision"), 22, 0)
+        val due = System.currentTimeMillis() + 60_000L
+        val body = "הודעה ששעתה חלפה"
+        val id = app.schedules.schedule(7, scope, body, due)
+        ScheduleQueue(app, now = { due + MAX_DELAY_MS + 1 },
+            cipher = { name -> GcmBotTokenCipher(name) { app.scheduleKey } }).use { expired ->
+            assertEquals(ScheduleState.MISSED, expired.lookup(7, scope)!!.state)
+        }
+        assertEquals(body, app.schedules.lookup(7, scope)!!.text)
+        fun panel() = dialog().window!!.decorView.tree()
+        control("פעולות צ'אט").performClick()
+        await { dialog()?.isShowing == true && dialog().listView != null }
+        choose("הודעה מתוזמנת")
+        await { dialog()?.isShowing == true && panel().any { it is TextView && it.text == "שחזר טקסט לטיוטה" } }
+        assertTrue(panel().any { it is TextView && it.text == body })
+        findField().setText("טיוטה קיימת")
+        panel().first { it is TextView && it.text == "שחזר טקסט לטיוטה" }.performClick()
+        assertEquals("טיוטה קיימת", findField().text.toString())
+        findField().setText("")
+        panel().first { it is TextView && it.text == "שחזר טקסט לטיוטה" }.performClick()
+        await { findField().text.toString() == body }
+        assertEquals(ScheduleState.MISSED, app.schedules.lookup(7, scope)!!.state)
+        assertEquals(0, app.textWrites.get())
+        assertTrue(app.schedules.dismiss(7, scope, id))
+    })
+
     @Test fun ambiguousWriteSurvivesRotationAndRequiresManualConfirmation() = runScreen(::conversation, { controller ->
         openConversation()
         app.sendFailure = "disconnect"

@@ -25,8 +25,9 @@ internal class ScheduledText(
         val json = JSONObject().put("bot", bot).put("revision", scope.credential)
             .put("chat", scope.chat).put("topic", scope.topic).put("due", due)
             .put("type", type).put("forum", forum)
-        // The body is no longer needed once a worker has claimed this delivery.
-        if (next == ScheduleState.WAITING) json.put("text", text)
+        // Keep the encrypted original until the user can recover or dismiss a failure.
+        // UNCERTAIN is still a durable crash fence, never a retryable state.
+        if (next != ScheduleState.SENT && next != ScheduleState.CANCELLED) json.put("text", text)
         return ContentValues().apply {
             put("id", id)
             put("route", route)
