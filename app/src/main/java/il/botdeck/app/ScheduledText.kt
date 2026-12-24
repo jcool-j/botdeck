@@ -11,7 +11,7 @@ import java.util.UUID
 internal const val MAX_DELAY_MS = 5 * 60_000L
 
 internal enum class ScheduleState {
-    WAITING, MISSED, BLOCKED, INTERRUPTED, REJECTED, UNCERTAIN, SENT, CANCELLED
+    WAITING, MISSED, BLOCKED, DUPLICATE_RISK, INTERRUPTED, REJECTED, UNCERTAIN, SENT, CANCELLED
 }
 
 // Keep sensitive fields out of toString, job parameters, logs and saved instance state.
@@ -21,6 +21,8 @@ internal class ScheduledText(
 ) {
     val route: String get() = scheduleRoute(scope.credential, scope.chat) + "/" +
         tag("$bot:${scope.credential}:${scope.chat}:${scope.topic}")
+
+    fun parameters(): JSONObject = messageParameters(scope.chat, false, 0).withThread(scope.topic).put("text", text)
 
     fun values(next: ScheduleState, cipher: (String) -> BotTokenCipher): ContentValues {
         val json = JSONObject().put("bot", bot).put("revision", scope.credential)
@@ -140,13 +142,20 @@ internal class ScheduleQueue(
     }
 
     // Editing replaces the UUID. A stale wake-up cannot claim the replacement, even after a rollback.
-    fun schedule(bot: Long, scope: SendScope, text: String, due: Long, replace: String? = null): String {
+    fun schedule(bot: Long, scope: SendScope, text: String, due: Long, replace: String? = null): String =
+        synchronized(app.store) { scheduleLocked(bot, scope, text, due, replace) }
+
+    private fun scheduleLocked(bot: Long, scope: SendScope, text: String, due: Long, replace: String?): String {
         require(text.isNotBlank() && text.length <= 4096 && due > now())
         // An edit may reuse only the exact authenticated topic of a pending job.
         // A new job still requires a topic seen in local message history.
         val chat = currentChat(bot, scope, requireKnownTopic = replace == null)
         val item = ScheduledText(UUID.randomUUID().toString(), bot, scope, due, text,
             chat.getString("type"), chat.isForum())
+        // Recheck the confirmed text and target against the live ledger, with
+        // the same Store lock used by foreground/background claims. Scheduling
+        // never overrides a warning or reserves the text until it is due.
+        app.store.retryLedger.requireClear(scope, SubmittedMessage(text, null, item.parameters()))
         val values = item.values(ScheduleState.WAITING, cipher)
         val db = writableDatabase
         var obsolete: Int? = null
@@ -233,7 +242,7 @@ internal class ScheduleQueue(
         val scope = item.scope
         val bot: JSONObject
         val client: TelegramApi
-        val params = JSONObject().put("chat_id", scope.chat).withThread(scope.topic).put("text", item.text)
+        val params = item.parameters()
         try {
             bot = checkNotNull(app.store.currentBot(item.bot, scope.credential))
             client = app.updates.api(bot)
@@ -245,29 +254,50 @@ internal class ScheduleQueue(
             if (timely()) transition(item, ScheduleState.BLOCKED)
             return
         }
-        // Durable compare-and-set BEFORE the only network write. Process death, parallel workers,
-        // OS redelivery and cancellation can never turn this UUID back into WAITING.
-        if (stopped() || !timely() || !transition(item, ScheduleState.UNCERTAIN)) return
+        if (stopped() || !timely()) return
+        val ledger = app.store.retryLedger
+        val claim = try {
+            app.store.claimSend(item.bot, scope, SubmittedMessage(item.text, null, params), confirmed = false)
+        } catch (_: RetryConflict) {
+            transition(item, ScheduleState.DUPLICATE_RISK)
+            return
+        } catch (_: Exception) {
+            transition(item, ScheduleState.BLOCKED)
+            return
+        }
+        var outcome = MessageResult(false)
         fun finish(state: ScheduleState) = transition(item, state, ScheduleState.UNCERTAIN)
         try {
-            verify(item)
-            check(!stopped())
-        } catch (_: Exception) {
-            finish(ScheduleState.BLOCKED)
-            return
+            // Both durable fences are committed before the only network write.
+            // Cancellation, editing or process death cannot replay this UUID.
+            if (stopped() || !timely() || !transition(item, ScheduleState.UNCERTAIN)) return
+            try {
+                verify(item)
+                check(!stopped())
+            } catch (_: Exception) {
+                finish(ScheduleState.BLOCKED)
+                return
+            }
+            val late = now() - item.due
+            if (late !in 0..MAX_DELAY_MS) {
+                finish(if (late < 0) ScheduleState.BLOCKED else ScheduleState.MISSED)
+                return
+            }
+            outcome = MessageResult(false, uncertain = true)
+            val result = try { client.callObj("sendMessage", params) } catch (e: Exception) {
+                if (e is ApiException && e.rejected) {
+                    outcome = MessageResult(false)
+                    finish(ScheduleState.REJECTED)
+                }
+                return
+            }
+            if (result.optLong("message_id") <= 0 || result.optJSONObject("chat")?.optLong("id") != scope.chat ||
+                forumThread(result) != scope.topic) return
+            outcome = MessageResult(true)
+            finish(ScheduleState.SENT)
+            app.updates.saveMessage(bot, result, outgoing = true, sentThread = scope.topic)
+        } finally {
+            ledger.complete(claim, outcome)
         }
-        val late = now() - item.due
-        if (late !in 0..MAX_DELAY_MS) {
-            finish(if (late < 0) ScheduleState.BLOCKED else ScheduleState.MISSED)
-            return
-        }
-        val result = try { client.callObj("sendMessage", params) } catch (e: Exception) {
-            if (e is ApiException && e.rejected) finish(ScheduleState.REJECTED)
-            return
-        }
-        if (result.optLong("message_id") <= 0 || result.optJSONObject("chat")?.optLong("id") != scope.chat ||
-            forumThread(result) != scope.topic) return
-        finish(ScheduleState.SENT)
-        app.updates.saveMessage(bot, result, outgoing = true, sentThread = scope.topic)
     }
 }
