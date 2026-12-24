@@ -23,10 +23,13 @@ class MessageWindowTest {
         val composer = Composer("a", 42, 10)
         val window = composer.window
         val anchor = 441L * 7
-        assertEquals(60, window.visible(messages, false, null, 2, 0).size)
+        assertEquals(60, window.visible(messages, jumpId = 2).size)
         val shifted = messages.drop(1) + JSONObject().put("id", 3)
-        assertTrue(window.visible(shifted, false, anchor).any { it.optLong("id") == anchor })
-        assertEquals(messages, window.visible(messages, false, anchor, 7))
+        assertTrue(window.visible(shifted, anchor = anchor).any { it.optLong("id") == anchor })
+        assertEquals(messages.take(60), window.visible(messages, jumpId = 7))
+        assertTrue(window.hasNewer)
+        assertEquals(messages.take(120), window.visible(messages, append = true))
+        assertEquals(messages.takeLast(60), window.visible(messages, jumpId = 0))
         for (other in listOf(Composer("b", 42, 10), Composer("a", 99, 10), Composer("a", 42, 20))) {
             assertEquals(60, other.window.visible(messages, false).size)
         }

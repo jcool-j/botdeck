@@ -516,7 +516,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val bottom = iconButton("back", "חזרה לתחתית השיחה", INK, SURFACE) {
                 owner.returnMessageId = null
                 returnButton.visibility = View.GONE
-                scroll.smoothScrollTo(0, content.height)
+                if (owner.window.hasNewer) restoreWindow(content, ReadingPosition.BOTTOM)
+                else scroll.smoothScrollTo(0, content.height)
             }.apply {
                 rotation = 90f
                 elevation = dp(3).toFloat()
@@ -526,15 +527,23 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 marginEnd = dp(10); bottomMargin = dp(10)
             })
             fun updateBottom() {
-                val show = content.height - scroll.height - scroll.scrollY > dp(72)
+                val show = owner.window.hasNewer || content.height - scroll.height - scroll.scrollY > dp(72)
                 if (show && bottom.visibility != View.VISIBLE) bottom.appear()
                 bottom.visibility = if (show) View.VISIBLE else View.GONE
             }
             val loadEarlier = Runnable {
-                if (root === content && scroll.scrollY <= dp(160)) prependMessages(content)
+                if (root === content && scroll.scrollY <= dp(160)) extendMessages(content, older = true)
+            }
+            val loadLater = Runnable {
+                if (root === content && content.height - scroll.height - scroll.scrollY <= dp(160))
+                    extendMessages(content, older = false)
             }
             scroll.setOnScrollChangeListener { _, _, y, _, oldY ->
                 updateBottom()
+                if (owner.window.hasNewer && y > oldY && content.height - scroll.height - y <= dp(160)) {
+                    scroll.removeCallbacks(loadLater)
+                    scroll.postDelayed(loadLater, 80)
+                }
                 if (owner.window.hasOlder && y < oldY && y <= dp(160)) {
                     scroll.removeCallbacks(loadEarlier)
                     scroll.postDelayed(loadEarlier, 80)
@@ -1174,7 +1183,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (scroll.height <= 0) return null
         val remaining = content.height - scroll.height - scroll.scrollY
         // Preserve an explicit search hit even when close to the last message.
-        if (remaining <= 0 || (localSearchView?.messageId == null && remaining <= dp(72))) {
+        if (!draft.window.hasNewer && (remaining <= 0 || (localSearchView?.messageId == null && remaining <= dp(72)))) {
             return ReadingPosition.BOTTOM
         }
         return ReadingPosition.capture(content)
@@ -1215,8 +1224,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val frame = content.parent.parent as FrameLayout
         val button = frame.findViewWithTag<View>(RETURN_BUTTON) ?: return
         val id = draft.returnMessageId
-        if (id == null || content.findViewWithTag<View>(id) == null) {
-            draft.returnMessageId = null
+        if (id == null) {
             button.visibility = View.GONE
         } else if (button.visibility != View.VISIBLE) {
             button.visibility = View.VISIBLE
@@ -1224,18 +1232,35 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
-    private fun prependMessages(content: LinearLayout) {
-        if (root !== content || !draft.window.hasOlder) return
+    private fun restoreWindow(content: LinearLayout, position: ReadingPosition) {
+        if (root !== content) return
         val bot = currentBot ?: return
         val chat = currentChat ?: return
         if (!store.isCurrent(bot)) return
-        renderMessages(bot, chat, content, false, ReadingPosition.capture(content), prepend = true)
+        if (position == ReadingPosition.BOTTOM && draft.window.hasNewer) {
+            renderMessages(bot, chat, content, false, jumpId = 0L)
+        } else if (position.id != null && draft.window.hasNewer) {
+            renderMessages(bot, chat, content, false, jumpId = position.id)
+        } else position.id?.let { messageView(content, it) }
+        androidx.core.view.OneShotPreDrawListener.add(content) {
+            if (root === content && draft.inChatSearch?.selectedId == null)
+                (content.parent as ScrollView).scrollTo(0, position.resolve(content))
+        }
+        content.invalidate()
+    }
+
+    private fun extendMessages(content: LinearLayout, older: Boolean) {
+        if (root !== content || !(if (older) draft.window.hasOlder else draft.window.hasNewer)) return
+        val bot = currentBot ?: return
+        val chat = currentChat ?: return
+        if (!store.isCurrent(bot)) return
+        renderMessages(bot, chat, content, false, ReadingPosition.capture(content), prepend = older, append = !older)
     }
 
     private fun messageView(content: LinearLayout, id: Long): View? {
         if (root !== content || id <= 0) return null
         content.findViewWithTag<View>(id)?.let { return it }
-        if (!draft.window.hasOlder) return null
+        if (!draft.window.hasOlder && !draft.window.hasNewer) return null
         val bot = currentBot ?: return null
         val chat = currentChat ?: return null
         if (!store.isCurrent(bot)) return null
@@ -1273,7 +1298,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     private fun renderMessages(bot: JSONObject, chat: JSONObject, content: LinearLayout,
                                scrollToEnd: Boolean, resumeAt: ReadingPosition? = null,
-                               jumpId: Long? = null, prepend: Boolean = false) {
+                               jumpId: Long? = null, prepend: Boolean = false, append: Boolean = false) {
         val focusId = localSearchView?.messageId
         var match: View? = null
         val scroll = content.parent as ScrollView
@@ -1282,10 +1307,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val rows = MessageRows(content)
         val all = store.messages(bot.optLong("id"), chat.optLong("id"))
             .filter { it.optLong("thread") == draft.threadId }
-        val msgs = draft.window.visible(all, prepend, jumpId, position?.id, focusId,
-            draft.returnMessageId, draft.inChatSearch?.origin?.id)
+        val destination = jumpId ?: focusId?.takeIf { scrollToEnd && position == null }
+        val msgs = draft.window.visible(all, prepend, append, destination, position?.id)
         if (draft.window.hasOlder) rows.add(btn("הצגת הודעות קודמות", false) {
-            prependMessages(content)
+            extendMessages(content, older = true)
         }.apply {
             layoutParams = LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.CENTER_HORIZONTAL }
         })
@@ -1436,15 +1461,21 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
             rows.add(bubble)
         }
+        if (draft.window.hasNewer) rows.add(btn("הצגת הודעות מאוחרות יותר", false) {
+            extendMessages(content, older = false)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        })
         rows.applyChanges()
+        draft.returnMessageId?.let { if (it !in byId) draft.returnMessageId = null }
         showReturnButton(content)
         if (jumpId != null) return // caller will position the new destination after layout
-        if (prepend) {
-            chatSearch?.onPrepend()
+        if (prepend || append) {
+            chatSearch?.onPageExtended()
             androidx.core.view.OneShotPreDrawListener.add(scroll) {
                 if (root !== content || position == null) return@add
                 // A screen full of service events may have no stable Telegram ID.
-                val y = if (position.id == null && position != ReadingPosition.BOTTOM)
+                val y = if (prepend && position.id == null && position != ReadingPosition.BOTTOM)
                     position.fallbackY + (content.height - priorHeight) else position.resolve(content)
                 scroll.scrollTo(0, y.coerceAtLeast(0))
             }
@@ -1689,7 +1720,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         outer.addView(controls)
         val keyboard = getSystemService(android.view.inputmethod.InputMethodManager::class.java)
         val panel = ChatSearchPanel(store, bot.getLong("id"), owner, state, content, query, count, older, newer,
-            clear, { id -> messageView(content, id) }) {
+            clear, { id -> messageView(content, id) }, { restoreWindow(content, it) }) {
             chatSearch = null
             keyboard?.hideSoftInputFromWindow(query.windowToken, 0)
             outer.removeView(controls)

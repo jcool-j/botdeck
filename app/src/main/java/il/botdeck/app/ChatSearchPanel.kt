@@ -35,6 +35,7 @@ internal class ChatSearchPanel(
     private val newer: View,
     private val clear: View,
     private val loadRow: (Long) -> View?,
+    private val restoreWindow: (ReadingPosition) -> Unit,
     private val onClose: () -> Unit
 ) {
     companion object {
@@ -146,7 +147,7 @@ internal class ChatSearchPanel(
         if (row != null) mark(row, center = true)
     }
 
-    fun onPrepend() {
+    fun onPageExtended() {
         val old = selected ?: return
         if (disposed || old.parent === content) return
         // The old page's first bubble may have gained a same-sender neighbour.
@@ -193,10 +194,7 @@ internal class ChatSearchPanel(
     }
 
     private fun restore() {
-        val position = state.origin ?: return
-        scroll.post {
-            if (content.isAttachedToWindow && selected == null) scroll.scrollTo(0, position.resolve(content))
-        }
+        state.origin?.let(restoreWindow)
     }
 
     fun close() {
