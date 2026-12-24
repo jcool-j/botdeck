@@ -1431,6 +1431,52 @@ class FeaturesTest {
             assertEquals(0, app.textWrites.get())
         })
 
+    @Test @Config(qualifiers = "en-rUS-w320dp-h480dp-night")
+    fun scheduleRemainsReachableAndCancellableAfterAllTopicMessagesExpire() = runScreen({ bot ->
+        mentionForum(bot)
+        val scope = SendScope(bot.getString("credential_revision"), -100, 10)
+        app.schedules.schedule(7, scope, "טקסט פרטי לתזמון", System.currentTimeMillis() + 3600000)
+        app.store.saveMessages(7, -100, emptyList())
+    }, {
+        openMentionForum()
+        val scope = SendScope(app.store.bots().single().getString("credential_revision"), -100, 10)
+        click("בחירת נושא")
+        await { dialog()?.isShowing == true && dialog().listView != null }
+        val list = dialog().listView
+        assertEquals(View.LAYOUT_DIRECTION_RTL, dialog().window!!.decorView.layoutDirection)
+        assertEquals(listOf("כללי", "נושא ‎#10 · תזמון במכשיר"),
+            (0 until list.count).map { list.getItemAtPosition(it).toString() })
+        choose("נושא ‎#10")
+        await { views().any { it.isShown && it.contentDescription == "שלח" } }
+        control("שלח").performLongClick()
+        await { mediaLabel("ביטול תזמון") != null }
+        assertNotNull(mediaLabel("טקסט פרטי לתזמון"))
+        mediaLabel("ביטול תזמון")!!.performClick()
+        await { app.schedules.lookup(7, scope)?.state == ScheduleState.CANCELLED }
+        assertNull(app.schedules.lookup(7, scope.copy(topic = 0)))
+        assertEquals(0, app.textWrites.get())
+    })
+
+    @Test fun cannotRestoreScheduledBodyToHiddenOfflineComposer() = runScreen({ bot ->
+        conversation(bot)
+        val scope = SendScope(bot.getString("credential_revision"), 22, 0)
+        app.schedules.schedule(7, scope, "הודעה ממתינה", System.currentTimeMillis() + 3600000)
+        app.getSystemService(android.app.job.JobScheduler::class.java)!!.cancelAll()
+        app.offline = true
+    }, {
+        click("Fixture")
+        click("שיחה")
+        control("פעולות צ'אט").performClick()
+        await { dialog()?.isShowing == true && dialog().listView != null }
+        choose("הודעה מתוזמנת")
+        await { mediaLabel("שחזר טקסט לטיוטה") != null }
+        mediaLabel("שחזר טקסט לטיוטה")!!.performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("הכתיבה אינה זמינה") == true }
+        assertTrue(views().filterIsInstance<EditText>().single().text.isEmpty())
+        assertNotNull(mediaLabel("הודעה ממתינה"))
+        assertEquals(0, app.textWrites.get())
+    })
+
     @Test fun missedScheduledTextCanBeRestoredWithoutOverwritingOrSending() = runScreen(::conversation, {
         openConversation()
         val scope = SendScope(app.store.bots().single().getString("credential_revision"), 22, 0)

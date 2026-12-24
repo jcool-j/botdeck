@@ -1713,9 +1713,34 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         viewer.show()
     }
 
-    private fun chooseTopic(bot: JSONObject, chat: JSONObject, select: (Long, String) -> Unit) {
-        val labels = topicLabels(store.messages(bot.getLong("id"), chat.getLong("id")))
-        menu("נושאים מהודעות שנשמרו במכשיר", labels.map { (id, label) -> label to { select(id, label) } })
+    private fun chooseTopic(bot: JSONObject, chat: JSONObject, includeSchedules: Boolean = false,
+                            select: (Long, String) -> Unit) {
+        val botId = bot.getLong("id")
+        val chatId = chat.getLong("id")
+        val owner = draft
+        fun show(scheduled: Set<Long>) {
+            val labels = topicLabels(store.messages(botId, chatId)).toMutableMap()
+            for (id in scheduled) labels.putIfAbsent(id, "נושא ‎#$id · תזמון במכשיר")
+            val title = if (scheduled.isEmpty()) "נושאים מהודעות שנשמרו במכשיר" else "נושאים מהודעות ומתזמונים במכשיר"
+            menu(title, labels.map { (id, label) -> label to {
+                if (owner === draft && store.isCurrent(bot)) select(id, label)
+            } })
+        }
+        // Forward/copy targets must still come only from local messages.
+        if (!includeSchedules || !ScheduleQueue.exists(app)) return show(emptySet())
+        bgTask {
+            val topics = try {
+                app.schedules.forumTopics(botId, owner.revision, chatId)
+            } catch (_: Exception) {
+                toast("לא ניתן לטעון נושאים מהתזמונים. מוצגים נושאים מההיסטוריה בלבד")
+                emptySet()
+            }
+            post {
+                if (currentBot === bot && currentChat === chat && owner === draft &&
+                    chatSearch == null && store.isCurrent(bot)) show(topics)
+            }
+            null
+        }
     }
 
     private fun showChat(bot: JSONObject, chat: JSONObject, keepScroll: Boolean = false,
@@ -1751,7 +1776,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val labels = topicLabels(store.messages(bot.getLong("id"), chat.getLong("id")))
             val label = labels[draft.threadId] ?: "נושא ‎#${draft.threadId}"
             val topics = btn("בחירת נושא · $label", false) {
-                chooseTopic(bot, chat) { id, _ ->
+                chooseTopic(bot, chat, includeSchedules = true) { id, _ ->
                     if (id != draft.threadId) {
                         fun switch() {
                             draft = Composer(bot.getString("credential_revision"), chat.getLong("id"), id)
@@ -2156,7 +2181,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             appendLine(managementIdentity("בוט", bot.optString("name"), botId))
             append(managementIdentity("צ׳אט", chatTitle(chat), scope.chat))
             if (chat.isForum()) {
-                val name = topicLabels(store.messages(botId, scope.chat))[scope.topic].orEmpty()
+                val name = topicLabels(store.messages(botId, scope.chat))[scope.topic] ?: "ללא שם בהיסטוריה המקומית"
                 append("\n" + managementIdentity("נושא", name, scope.topic))
             }
         }
@@ -2244,10 +2269,12 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 if (recoverable) info.addView(btn("שחזר טקסט לטיוטה", false) {
                     val field = activeInput
                     fun canRestore() = current() && field != null && field === activeInput &&
-                        field.text.isEmpty() && owner.edit == null && owner.reply == null &&
+                        field.isEnabled && field.isShown && field.text.isEmpty() && owner.edit == null && owner.reply == null &&
                         owner.mentions.isEmpty() && owner.parseMode == null && !owner.silent &&
                         owner.chosenFile == null && app.pendingSend(owner) == null
-                    if (!canRestore()) {
+                    if (field?.isEnabled != true || !field.isShown) {
+                        toast("הכתיבה אינה זמינה כרגע. הטקסט נשמר בתוצאה במכשיר")
+                    } else if (!canRestore()) {
                         toast("יש לפתוח טיוטה ריקה באותה שיחה כדי לשחזר את הטקסט")
                     } else bgTask {
                         val fresh = app.schedules.lookup(botId, scope)

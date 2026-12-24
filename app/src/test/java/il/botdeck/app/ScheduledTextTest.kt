@@ -122,6 +122,31 @@ class ScheduledTextTest {
         assertEquals(0, app.textWrites.get())
     }
 
+    @Test fun historyPruningAllowsOnlyExactPendingReplacementInTheSameScope() {
+        val forum = scope.copy(chat = -100, topic = 9)
+        val id = queue.schedule(7, forum, text, due)
+        app.store.saveMessages(7, -100, emptyList())
+        queue.close()
+        queue = open()
+        val other = app.store.saveBot(JSONObject().put("id", 8), "8:fixture")
+        assertEquals(setOf(9L), queue.forumTopics(7, scope.credential, -100))
+        assertTrue(queue.forumTopics(7, scope.credential, 22).isEmpty())
+        assertTrue(queue.forumTopics(8, other.getString("credential_revision"), -100).isEmpty())
+        assertTrue(queue.forumTopics(8, scope.credential, -100).isEmpty())
+        assertTrue(runCatching { queue.schedule(7, forum.copy(topic = 11), text, due, id) }.isFailure)
+        assertTrue(runCatching { queue.schedule(7, forum, text, due, "stale") }.isFailure)
+        val changed = queue.schedule(7, forum, "טקסט מעודכן", due, id)
+        assertEquals("טקסט מעודכן", queue.lookup(7, forum)!!.text)
+        assertTrue(queue.cancel(7, forum, changed))
+        assertTrue(queue.dismiss(7, forum, changed))
+        assertTrue(queue.forumTopics(7, scope.credential, -100).isEmpty())
+        assertTrue(runCatching { queue.schedule(7, forum, text, due) }.isFailure)
+        time = due
+        queue.deliver(id)
+        queue.deliver(changed)
+        assertEquals(0, app.textWrites.get())
+    }
+
     @Test fun forumDoesNotFallbackToGeneral() {
         val forum = scope.copy(chat = -100, topic = 9)
         val id = queue.schedule(7, forum, text, due)

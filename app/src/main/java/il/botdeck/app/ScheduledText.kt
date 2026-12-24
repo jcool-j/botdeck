@@ -1,6 +1,7 @@
 package il.botdeck.app
 
 import android.content.ContentValues
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONObject
@@ -56,7 +57,12 @@ internal class ScheduleQueue(
     private val wake: ScheduleWake = AndroidScheduleWake(app),
     private val now: () -> Long = System::currentTimeMillis,
     private val cipher: (String) -> BotTokenCipher = ::scheduleCipher
-) : SQLiteOpenHelper(app, "scheduled.db", null, 1) {
+) : SQLiteOpenHelper(app, DATABASE, null, 1) {
+    companion object {
+        private const val DATABASE = "scheduled.db"
+        fun exists(app: BotDeckApp) = app.getDatabasePath(DATABASE).exists()
+    }
+
     override fun onConfigure(db: SQLiteDatabase) {
         db.execSQL("PRAGMA synchronous=FULL")
     }
@@ -70,18 +76,38 @@ internal class ScheduleQueue(
 
     private fun read(db: SQLiteDatabase, column: String, key: String): Pair<Int, ScheduledText>? =
         db.query("deliveries", null, "$column=?", arrayOf(key), null, null, null).use { c ->
-            if (!c.moveToFirst()) return null
-            fun value(name: String) = c.getString(c.getColumnIndexOrThrow(name))
-            val id = value("id")
-            val route = value("route")
-            val state = ScheduleState.valueOf(value("state"))
-            val json = JSONObject(cipher("$id:$route:$state").decrypt(0, value("box")))
-            val scope = SendScope(json.getString("revision"), json.getLong("chat"), json.getLong("topic"))
-            val item = ScheduledText(id, json.getLong("bot"), scope, json.getLong("due"),
-                json.optString("text"), json.getString("type"), json.getBoolean("forum"), state)
-            check(item.route == route)
-            value("job").toInt() to item
+            if (c.moveToFirst()) decode(c) else null
         }
+
+    private fun decode(c: Cursor): Pair<Int, ScheduledText> {
+        fun value(name: String) = c.getString(c.getColumnIndexOrThrow(name))
+        val id = value("id")
+        val route = value("route")
+        val state = ScheduleState.valueOf(value("state"))
+        val json = JSONObject(cipher("$id:$route:$state").decrypt(0, value("box")))
+        val scope = SendScope(json.getString("revision"), json.getLong("chat"), json.getLong("topic"))
+        val item = ScheduledText(id, json.getLong("bot"), scope, json.getLong("due"),
+            json.optString("text"), json.getString("type"), json.getBoolean("forum"), state)
+        check(item.route == route)
+        return value("job").toInt() to item
+    }
+
+    // A confirmed job can outlive the last retained message in its topic. Only
+    // expose authenticated topic IDs to the chat switcher, never message bodies.
+    fun forumTopics(bot: Long, revision: String, chat: Long): Set<Long> {
+        if (!app.store.isCurrentCredential(bot, revision)) return emptySet()
+        val prefix = scheduleRoute(revision, chat) + "/"
+        val args = arrayOf(prefix.length.toString(), prefix)
+        val topics = mutableSetOf<Long>()
+        readableDatabase.query("deliveries", null, "substr(route, 1, ?) = ?", args, null, null, null).use { rows ->
+            while (rows.moveToNext()) {
+                val item = decode(rows).second
+                if (item.bot == bot && item.scope.credential == revision && item.scope.chat == chat &&
+                    item.forum && item.scope.topic > 0) topics.add(item.scope.topic)
+            }
+        }
+        return topics
+    }
 
     private fun currentChat(bot: Long, scope: SendScope, requireKnownTopic: Boolean = true): JSONObject {
         check(app.store.isCurrentCredential(bot, scope.credential))
@@ -116,7 +142,9 @@ internal class ScheduleQueue(
     // Editing replaces the UUID. A stale wake-up cannot claim the replacement, even after a rollback.
     fun schedule(bot: Long, scope: SendScope, text: String, due: Long, replace: String? = null): String {
         require(text.isNotBlank() && text.length <= 4096 && due > now())
-        val chat = currentChat(bot, scope)
+        // An edit may reuse only the exact authenticated topic of a pending job.
+        // A new job still requires a topic seen in local message history.
+        val chat = currentChat(bot, scope, requireKnownTopic = replace == null)
         val item = ScheduledText(UUID.randomUUID().toString(), bot, scope, due, text,
             chat.getString("type"), chat.isForum())
         val values = item.values(ScheduleState.WAITING, cipher)
@@ -127,7 +155,9 @@ internal class ScheduleQueue(
             val prior = read(db, "route", item.route)
             if (prior != null) {
                 val old = prior.second
-                check(old.id == replace && old.state == ScheduleState.WAITING && old.due > now())
+                check(old.id == replace && old.bot == bot && old.scope == scope &&
+                    old.type == item.type && old.forum == item.forum &&
+                    old.state == ScheduleState.WAITING && old.due > now())
                 check(db.delete("deliveries", "id=?", arrayOf(old.id)) == 1)
                 obsolete = prior.first
             } else check(replace == null)
@@ -156,7 +186,7 @@ internal class ScheduleQueue(
     }
 
     fun forget(revision: String, chat: Long? = null) {
-        if (!app.getDatabasePath("scheduled.db").exists()) return
+        if (!exists(app)) return
         val db = writableDatabase
         val prefix = scheduleRoute(revision, chat) + "/"
         val args = arrayOf(prefix.length.toString(), prefix)
