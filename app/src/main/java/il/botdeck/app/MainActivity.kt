@@ -66,6 +66,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private var localSearchView: LocalSearchView? = null
     private var draft = Composer("", 0)
     private var activeInput: EditText? = null
+    private var chatSearch: ChatSearchPanel? = null
     private val accessByChat = mutableMapOf<Pair<Long, Long>, ChatAccess>() // UI thread only
     private fun accessKey(bot: JSONObject, chat: JSONObject) = bot.optLong("id") to chat.optLong("id")
     private fun keysTrue(json: JSONObject) = json.keys().asSequence().filter { json.optBoolean(it) }.toSet()
@@ -184,6 +185,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         scaleType = ImageView.ScaleType.FIT_CENTER
         setImageDrawable(if (kind == "back") TelegramBack(ink, resources.displayMetrics.density) else glyph(when (kind) {
             "add" -> if (currentBot == null) R.drawable.tg_outline_add_account else R.drawable.tg_filled_fab_compose_32
+            "search" -> R.drawable.tg_outline_header_search
             "wallpaper" -> R.drawable.tg_msg_gallery
             "return" -> R.drawable.tg_menu_reply
             "send" -> R.drawable.tg_send_plane_24
@@ -257,6 +259,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     override fun onBackPressed() {
         val bot = currentBot
         when {
+            chatSearch != null -> chatSearch?.close()
             bot == null -> super.onBackPressed()
             currentChat != null -> showChats(bot)
             else -> showBots()
@@ -278,6 +281,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     override fun onDestroy() {
+        chatSearch?.dispose()
+        chatSearch = null
         if (app.listener === this) app.listener = null
         ui.removeCallbacksAndMessages(null)
         super.onDestroy()
@@ -404,6 +409,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun screen(title: String, back: (() -> Unit)? = null, actions: List<Pair<String, () -> Unit>> = emptyList(),
                        isChat: Boolean = false, subtitle: String? = null, avatarId: Long? = null,
                        onIdentity: (() -> Unit)? = null): LinearLayout {
+        chatSearch?.dispose()
+        chatSearch = null
         connectionLabels.clear()
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(if (isChat) CHAT_BG else BG)
@@ -446,6 +453,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         actions.filterNot { it === add }.forEach { (label, fn) ->
             val kind = when (label) {
                 "רקע הצ'אט" -> "wallpaper"
+                "חיפוש בשיחה" -> "search"
                 "ניהול הבוט" -> "settings"
                 else -> "more"
             }
@@ -994,6 +1002,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 }, bubbleText())
             }
             val body = tv(m.optString("text"), if (service) 13f else 16f, if (service) Color.WHITE else INK).apply {
+                tag = ChatSearchPanel.BODY
                 maxWidth = width; textDirection = View.TEXT_DIRECTION_FIRST_STRONG_RTL; textAlignment = View.TEXT_ALIGNMENT_TEXT_START
             }
             bubble.addView(body, bubbleText())
@@ -1049,6 +1058,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             content.addView(bubble)
         }
         showReturnButton(content)
+        chatSearch?.refresh()
         scroll.post {
             if (root !== content) return@post
             val target = match
@@ -1135,7 +1145,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         currentBot = bot; currentChat = chat
         val content = screen(chatTitle(chat), back = { showChats(bot) },
-            actions = listOf("רקע הצ'אט" to { if (!savingWallpaper) showWallpaperPicker(wallpaperChat(bot, chat)) },
+            actions = listOf("חיפוש בשיחה" to {
+                if (currentBot === bot && currentChat === chat && chatSearch == null) {
+                    root?.let { enterChatSearch(bot, chat, it) }
+                }
+            }, "רקע הצ'אט" to { if (!savingWallpaper) showWallpaperPicker(wallpaperChat(bot, chat)) },
                 "פעולות צ'אט" to { chatActions(bot, chat) }), isChat = true,
             subtitle = chatKindLabel(chat), avatarId = chat.optLong("id"), onIdentity = { chatInfo(bot, chat) })
         refreshChatWallpaper(wallpaperChat(bot, chat))
@@ -1230,7 +1244,71 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         val key = accessKey(bot, chat)
         activeComposer?.invoke(accessByChat[key] ?: ChatAccess(ChatKind.UNKNOWN))
-        loadComposerAccess(bot, chat)
+        if (draft.inChatSearch != null) enterChatSearch(bot, chat, content, restoring = true)
+        else loadComposerAccess(bot, chat)
+    }
+
+    private fun enterChatSearch(bot: JSONObject, chat: JSONObject, content: LinearLayout, restoring: Boolean = false) {
+        val owner = draft
+        val state = owner.inChatSearch ?: ChatSearchState(readingPosition(content)).also { owner.inChatSearch = it }
+        val scroll = content.parent as ScrollView
+        val frame = scroll.parent as FrameLayout
+        val outer = frame.parent as LinearLayout
+        val header = outer.getChildAt(0)
+        val hidden = (0 until outer.childCount).map { outer.getChildAt(it) }
+            .filter { it !== frame && it.visibility == View.VISIBLE }
+        hidden.forEach { it.visibility = View.GONE }
+        val title = if (chat.isForum()) "חיפוש בנושא הנוכחי" else "חיפוש בשיחה"
+        val query = input(title).apply {
+            setSingleLine(true)
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH or
+                android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            contentDescription = title
+            background = bg(BG, 24)
+            setPaddingRelative(dp(14), dp(8), dp(14), dp(8))
+        }
+        val clear = iconButton("close", "ניקוי החיפוש", MUTED) {}
+        val bar = LinearLayout(this).apply {
+            setBackgroundColor(BAR)
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = header.minimumHeight
+            addView(iconButton("back", "סגירת החיפוש", INK) { chatSearch?.close() })
+            addView(query, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(clear)
+        }
+        val count = tv("", 15f, INK, true).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPaddingRelative(dp(14), dp(4), dp(6), dp(4))
+        }
+        val older = iconButton("back", "התאמה ישנה יותר", TEAL) {}.apply { rotation = -90f }
+        val newer = iconButton("back", "התאמה חדשה יותר", TEAL) {}.apply { rotation = 90f }
+        val controls = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(SURFACE)
+            minimumHeight = dp(48)
+            addView(count, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(older)
+            addView(newer)
+        }
+        outer.addView(bar, 0)
+        outer.addView(controls)
+        val keyboard = getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        val panel = ChatSearchPanel(store, bot.getLong("id"), owner, state, content, query, count, older, newer, clear) {
+            chatSearch = null
+            keyboard?.hideSoftInputFromWindow(query.windowToken, 0)
+            outer.removeView(controls)
+            outer.removeView(bar)
+            hidden.forEach { it.visibility = View.VISIBLE }
+            if (restoring && root === content) loadComposerAccess(bot, chat)
+        }
+        chatSearch = panel
+        panel.open()
+        query.requestFocus()
+        if (!restoring) query.post {
+            if (chatSearch === panel) keyboard?.showSoftInput(query, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     private class MentionColor(color: Int) : android.text.style.ForegroundColorSpan(color), android.text.NoCopySpan
@@ -1258,7 +1336,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         var loading = false
         var loadingAdmins = false
         var dismissed: MentionQuery? = null
-        fun active() = enabled && activeInput === field && owner === draft && !isDestroyed && !isFinishing
+        fun active() = enabled && chatSearch == null && activeInput === field && owner === draft && !isDestroyed && !isFinishing
         fun query() = if (active() && field.selectionStart == field.selectionEnd)
             mentionQuery(field.text, field.selectionStart) else null
         fun links() = if (editing) owner.editMentions else owner.mentions

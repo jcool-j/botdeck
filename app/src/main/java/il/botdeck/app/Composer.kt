@@ -17,6 +17,7 @@ internal class Composer(val revision: String, val chatId: Long, val threadId: Lo
     var sending = false
     // One local return point per active credential/chat/topic, never sent to Telegram.
     var returnMessageId: Long? = null
+    var inChatSearch: ChatSearchState? = null
 
     fun parameters(): JSONObject = messageParameters(chatId, silent, reply?.optLong("id") ?: 0, reply?.optJSONObject("selection")).withThread(threadId)
 }

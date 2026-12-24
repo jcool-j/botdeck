@@ -534,6 +534,132 @@ class FeaturesTest {
         assertFalse(app.sentBodies.single().has("entities"))
     })
 
+    private fun control(label: String) = views().first { it.isShown && it.contentDescription == label }
+    private fun findField() = views().filterIsInstance<EditText>().single { it.isShown }
+    private fun findText(value: String) {
+        findField().setText(value)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(230))
+    }
+    private fun waitForCount(expected: String) {
+        await { views().filterIsInstance<TextView>().any { it.isShown && it.text.toString() == expected } }
+    }
+
+    @Test @Config(qualifiers = "en-rUS-w360dp-h520dp")
+    fun inChatSearchMovesBetweenMessagesAndRestoresReadingAndDraft() = runScreen(::conversation, { controller ->
+        openConversation()
+        val text = "טיוטה לפני חיפוש"
+        findField().setText(text)
+        fun scroll() = views().filterIsInstance<ScrollView>().single { it.isShown }
+        fun row(id: Int) = label("הודעה $id לדוגמה").parent as ReplyCell
+        scroll().scrollTo(0, row(8).top + 5)
+        val before = app.accesses.get()
+        control("חיפוש בשיחה").performClick()
+        assertEquals(View.LAYOUT_DIRECTION_RTL, findField().layoutDirection)
+        assertFalse(findField().isSaveEnabled)
+        findText("לדוגמה")
+        waitForCount("1 מתוך 25")
+        assertTrue(row(25).isActivated)
+        assertFalse(control("התאמה חדשה יותר").isEnabled)
+        control("התאמה ישנה יותר").performClick()
+        waitForCount("2 מתוך 25")
+        assertTrue(row(24).isActivated)
+        assertFalse(row(25).isActivated)
+        control("התאמה חדשה יותר").performClick()
+        assertTrue(row(25).isActivated)
+        findText("הודעה 1 לדוגמה")
+        waitForCount("1 מתוך 1")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        assertTrue(row(1).isActivated)
+        assertTrue(scroll().scrollY < row(1).bottom)
+        assertFalse(control("התאמה ישנה יותר").isEnabled)
+        assertEquals(before, app.accesses.get())
+        controller.recreate()
+        activity = controller.get()
+        waitForCount("1 מתוך 1")
+        assertEquals("הודעה 1 לדוגמה", findField().text.toString())
+        assertTrue(row(1).isActivated)
+        assertEquals(before, app.accesses.get())
+        control("סגירת החיפוש").performClick()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        assertEquals(-5, row(8).top - scroll().scrollY)
+        assertEquals(text, findField().text.toString())
+        assertFalse(row(1).isActivated)
+        assertEquals(0, app.sends.get())
+    })
+
+    @Test fun inChatSearchKeepsTheSelectedIdWhenUpdatesArriveAndDropsRemovedResults() =
+        runScreen(::conversation, {
+            openConversation()
+            control("חיפוש בשיחה").performClick()
+            findText("לדוגמה")
+            waitForCount("1 מתוך 25")
+            control("התאמה ישנה יותר").performClick()
+            val bot = app.store.bots().single()
+            app.updates.saveMessage(bot, JSONObject("""{"message_id":30,"text":"תוספת לדוגמה",
+                "chat":{"id":22,"type":"private","first_name":"שיחה"}}"""))
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+            waitForCount("3 מתוך 26")
+            assertTrue((label("הודעה 24 לדוגמה").parent as ReplyCell).isActivated)
+            app.store.deleteMessage(bot, 22, 24)
+            activity.onChanged(7, 22, false)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+            waitForCount("1 מתוך 25")
+            assertTrue((label("תוספת לדוגמה").parent as ReplyCell).isActivated)
+            findField().setText("לדוגמה")
+            findText("אין מילה כזאת")
+            waitForCount("אין התאמות במכשיר")
+            assertFalse(control("התאמה ישנה יותר").isEnabled)
+            assertFalse(views().filterIsInstance<ReplyCell>().any { it.isActivated })
+            control("ניקוי החיפוש").performClick()
+            assertTrue(findField().text.isEmpty())
+            @Suppress("DEPRECATION")
+            activity.onBackPressed()
+            assertTrue(control("חיפוש בשיחה").isShown)
+        })
+
+    @Test @Config(qualifiers = "en-rUS-w320dp-h580dp-night")
+    fun nestedSearchMatchesPointedCaptionOnlyInActiveBotChatAndTopicOffline() = runScreen({ bot ->
+        fun save(owner: JSONObject, chat: Long, id: Int, topic: Int, caption: String) {
+            app.updates.saveMessage(owner, JSONObject("""{"chat":{"id":$chat,"title":"פורום","is_forum":true,
+                "type":"supergroup"},"message_id":$id,"message_thread_id":$topic,"is_topic_message":true,
+                "document":{"file_id":"fixture","file_name":"test.pdf"}}""").put("caption", caption))
+        }
+        val second = app.store.saveBot(JSONObject("""{"id":8,"first_name":"משני"}"""), "8:fixture")
+        save(bot, -100, 10, 10, "כניסה ייחודית")
+        save(bot, -100, 11, 10, "🎈 שָׁלוֹם")
+        save(bot, -100, 20, 20, "שלום מנושא אחר")
+        save(bot, -200, 21, 10, "שלום מצ׳אט אחר")
+        save(second, -100, 30, 10, "שלום מבוט אחר")
+    }, { controller ->
+        try {
+            searchFor("כניסה ייחודית")
+            choose("פורום")
+            control("חיפוש בשיחה").performClick()
+            assertEquals("חיפוש בנושא הנוכחי", findField().hint)
+            findText("שלום")
+            waitForCount("1 מתוך 1")
+            val body = label("🎈 שָׁלוֹם").text as android.text.Spanned
+            val span = body.getSpans(0, body.length, android.text.style.BackgroundColorSpan::class.java).single()
+            assertEquals(3, body.getSpanStart(span))
+            assertEquals("שָׁלוֹם", body.subSequence(3, body.getSpanEnd(span)).toString())
+            controller.recreate()
+            activity = controller.get()
+            waitForCount("1 מתוך 1")
+            control("סגירת החיפוש").performClick()
+            assertTrue((label("כניסה ייחודית").parent as ReplyCell).isActivated)
+            assertTrue(label("תצוגה מקומית").isShown)
+            click("בחירת נושא")
+            choose("נושא ‎#20")
+            control("חיפוש בשיחה").performClick()
+            assertTrue(findField().text.isEmpty())
+            findText("כניסה ייחודית")
+            waitForCount("אין התאמות במכשיר")
+            assertEquals(0, app.accesses.get())
+            assertEquals(0, app.downloads.get())
+            assertEquals(0, app.sends.get())
+        } finally { app.store.removeBot(8) }
+    })
+
     private fun searchFor(query: String) {
         click("Fixture")
         click("חיפוש במכשיר")
