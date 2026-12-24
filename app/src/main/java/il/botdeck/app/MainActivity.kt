@@ -49,19 +49,21 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private var root: LinearLayout? = null
     private data class RetainedScreen(
         val revision: String,
-        val list: ReadingPosition?,
+        val list: DialogPosition?,
         val composer: Composer?,
         val reading: ReadingPosition? = null,
         val search: DeviceSearchState? = null
     )
     private var deviceState: DeviceSearchState? = null
     private var devicePanel: DeviceSearchPanel? = null
-    private var listPreviews = mutableMapOf<Long, Store.ChatPreview>()
-    private var listPosition: ReadingPosition? = null
+    private data class DialogPosition(val id: Long?, val index: Int, val offset: Int)
+    private var listPosition: DialogPosition? = null
+    private var dialogs: DialogAdapter? = null
+
     private fun captureList() {
-        if (currentBot != null && currentChat == null) {
-            root?.let { ReadingPosition.capture(it, keepStart = true) }?.let { listPosition = it }
-        }
+        val list = dialogs?.list ?: return
+        val first = list.getChildAt(0) ?: return
+        listPosition = DialogPosition(first.tag as? Long, list.firstVisiblePosition, first.top - list.paddingTop)
     }
     private var currentBot: JSONObject? = null
     private var currentChat: JSONObject? = null
@@ -344,8 +346,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private val refresh = Runnable {
         val bot = currentBot ?: return@Runnable
         val chat = currentChat
-        if (chat == null) devicePanel?.refresh() ?: showChats(bot)
-        else showChat(bot, chat, keepScroll = true)
+        when {
+            chat != null -> showChat(bot, chat, keepScroll = true)
+            devicePanel != null -> devicePanel?.refresh()
+            else -> dialogs?.refresh() ?: showChats(bot)
+        }
     }
 
     override fun onChanged(botId: Long, chatId: Long, roleChanged: Boolean) {
@@ -422,13 +427,13 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
     private fun screen(title: String, back: (() -> Unit)? = null, actions: List<Pair<String, () -> Unit>> = emptyList(),
                        isChat: Boolean = false, subtitle: String? = null, avatarId: Long? = null,
-                       onIdentity: (() -> Unit)? = null): LinearLayout {
+                       onIdentity: (() -> Unit)? = null, dialogList: ListView? = null): LinearLayout {
         devicePanel?.dispose()
         devicePanel = null
         chatSearch?.dispose()
         chatSearch = null
         connectionLabels.clear()
-        listPreviews = mutableMapOf()
+        dialogs = null
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(if (isChat) CHAT_BG else BG)
             layoutDirection = View.LAYOUT_DIRECTION_RTL; textDirection = View.TEXT_DIRECTION_FIRST_STRONG_RTL
@@ -487,7 +492,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             orientation = LinearLayout.VERTICAL; setPadding(0, dp(if (isChat) 10 else 0), 0, dp(8))
             if (isChat) gravity = Gravity.BOTTOM
         }
-        scroll.addView(content)
+        if (dialogList == null) scroll.addView(content) else dialogList.addHeaderView(content, null, false)
         if (isChat) {
             val frame = FrameLayout(this)
             frame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
@@ -529,9 +534,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             content.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateBottom() }
             outer.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
         } else if (add != null) {
-            content.setPadding(0, 0, 0, dp(92))
+            if (dialogList == null) content.setPadding(0, 0, 0, dp(92))
             val frame = FrameLayout(this)
-            frame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+            frame.addView(dialogList ?: scroll, FrameLayout.LayoutParams(-1, -1))
             frame.addView(iconButton("add", add.first.removePrefix("＋").trim(), Color.WHITE, BLUE, add.second).apply {
                 elevation = dp(5).toFloat()
             }, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.BOTTOM or Gravity.END).apply {
@@ -548,32 +553,63 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun chatKindLabel(chat: JSONObject) = when (chat.optString("type")) {
         "private" -> "שיחה פרטית"; "group", "supergroup" -> "קבוצה"; "channel" -> "ערוץ"; else -> "צ'אט"
     }
-    private fun listRow(title: String, sub: String, id: Long, time: String? = null, status: TextView? = null,
-                        action: () -> Unit, more: () -> Unit): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        tag = id
-        val row = LinearLayout(this@MainActivity).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(70)
-            setPaddingRelative(dp(11), dp(7), dp(4), dp(7)); background = touch(SURFACE, 0)
-            addView(avatar(title, id))
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL; setPaddingRelative(dp(10), 0, dp(4), 0)
+    // Same dialog geometry for bots and chats. Rebind every mutable field when recycled.
+    private inner class DialogRow(status: TextView? = null) : LinearLayout(this@MainActivity) {
+        private val badge = avatar("", 0)
+        private val name = tv("", 17f, INK, true)
+        private val clock = tv("", 12f, MUTED)
+        private val summary = tv("", 15f, MUTED)
+        private val more = iconButton("more", "", MUTED) {}
+        private val row = LinearLayout(this@MainActivity)
+
+        init {
+            orientation = VERTICAL
+            row.apply {
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(70)
+                setPaddingRelative(dp(11), dp(7), dp(4), dp(7))
+                background = touch(SURFACE, 0)
+                addView(badge)
                 addView(LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    addView(tv(title, 17f, INK, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END },
-                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                    if (!time.isNullOrEmpty()) addView(tv(time, 12f, MUTED).apply { textDirection = View.TEXT_DIRECTION_LTR })
-                })
-                addView(tv(sub, 15f, MUTED).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
-                status?.let { it.setPadding(dp(4), 0, dp(4), 0); addView(it) }
-            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(iconButton("more", "אפשרויות עבור $title", MUTED, action = more))
-            setOnClickListener { action() }; setOnLongClickListener { more(); true }
+                    orientation = VERTICAL
+                    setPaddingRelative(dp(10), 0, dp(4), 0)
+                    addView(LinearLayout(this@MainActivity).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        name.maxLines = 1
+                        name.ellipsize = TextUtils.TruncateAt.END
+                        addView(name, LayoutParams(0, -2, 1f))
+                        clock.textDirection = View.TEXT_DIRECTION_LTR
+                        addView(clock)
+                    })
+                    summary.maxLines = 1
+                    summary.ellipsize = TextUtils.TruncateAt.END
+                    addView(summary)
+                    status?.let { it.setPadding(dp(4), 0, dp(4), 0); addView(it) }
+                }, LayoutParams(0, -2, 1f))
+                addView(more)
+            }
+            addView(row)
+            addView(View(this@MainActivity).apply { setBackgroundColor(LINE) },
+                LayoutParams(-1, 1).apply { marginStart = dp(77) })
         }
-        addView(row)
-        addView(View(this@MainActivity).apply { setBackgroundColor(LINE) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { marginStart = dp(77) })
+
+        fun bind(title: String, sub: String, id: Long, time: String? = null,
+                 action: () -> Unit, options: () -> Unit) {
+            tag = id
+            name.text = title
+            summary.text = sub
+            clock.text = time.orEmpty()
+            clock.visibility = if (time.isNullOrEmpty()) GONE else VISIBLE
+            badge.text = initials(title)
+            badge.background = avatarGradient(id)
+            more.contentDescription = "אפשרויות עבור $title"
+            more.tooltipText = more.contentDescription
+            more.setOnClickListener { options() }
+            row.setOnClickListener { action() }
+            row.setOnLongClickListener { options(); true }
+        }
     }
+
     private fun toast(msg: String) = post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
     private fun api(bot: JSONObject) = updates.api(bot)
     private fun bgTask(work: () -> String?) {
@@ -724,9 +760,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val locked = bot.optBoolean("credentials_unavailable")
             val handle = bot.optString("username").takeIf { it.isNotBlank() }?.let { "@$it  ·  " }.orEmpty()
             val sub = if (locked) "הטוקן לא זמין · חבר מחדש" else "$handle${chats.size} צ׳אטים"
-            content.addView(listRow(title, sub, bot.optLong("id"),
-                status = if (locked) null else connectionLabel(bot),
-                action = { if (locked) addBotDialog() else showChats(bot) }, more = { botActions(bot) }))
+            content.addView(DialogRow(if (locked) null else connectionLabel(bot)).apply {
+                bind(title, sub, bot.optLong("id"),
+                    action = { if (locked) addBotDialog() else showChats(bot) }, options = { botActions(bot) })
+            })
         }
         if (bots.isNotEmpty()) content.addView(tv("טיפ: כדי שצ'אט יופיע, שלח הודעה לבוט או הוסף אותו לקבוצה. אפשר גם להוסיף צ'אט ידנית לפי מזהה או שם משתמש.", 13f, MUTED)
             .apply { setPadding(dp(20), dp(12), dp(20), dp(4)) })
@@ -756,10 +793,6 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun showChats(bot: JSONObject) {
         deviceState = null
         if (!store.isCurrent(bot)) { showBots(); return }
-        val previous = listPreviews.takeIf {
-            currentBot?.optString("credential_revision") == bot.optString("credential_revision") &&
-                currentBot?.optLong("id") == bot.optLong("id")
-        }
         // During recreation currentBot is not attached yet. onCreate already checked the revision.
         if (currentBot != null && currentBot?.optString("credential_revision") != bot.optString("credential_revision")) {
             listPosition = null
@@ -767,7 +800,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         activeComposer = null
         currentBot = bot; currentChat = null; localSearchView = null
         draft = Composer("", 0); activeInput = null
-        val content = screen(bot.optString("name"), back = { showBots() },
+        val adapter = DialogAdapter(bot)
+        val content = screen(bot.optString("name"), back = { showBots() }, dialogList = adapter.list,
             actions = listOf("＋ הוסף צ'אט" to { addChatDialog(bot) }, "ניהול הבוט" to { botActions(bot) }),
             subtitle = bot.optString("username").takeIf { it.isNotBlank() }?.let { "@$it" } ?: "הצ׳אטים שלי", avatarId = bot.optLong("id"), onIdentity = {
                 menu("החלפת בוט", store.bots().map { other ->
@@ -791,24 +825,63 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             setPaddingRelative(dp(14), dp(6), dp(14), dp(6))
             setOnClickListener { openDeviceSearch(bot) }
         }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(12), dp(2), dp(12), dp(8)) })
-        val chats = store.chats(bot.optLong("id"))
-        if (chats.isEmpty()) content.addView(emptyState(R.drawable.tg_settings_chat, "אין צ׳אטים עדיין",
+        dialogs = adapter
+        if (adapter.count == 0) content.addView(emptyState(R.drawable.tg_settings_chat, "אין צ׳אטים עדיין",
             "שלחו הודעה לבוט @${bot.optString("username")} או הוסיפו אותו לקבוצה. בקבוצות הבוט מקבל עדכונים בהתאם להרשאות ולהגדרות הפרטיות שלו."))
-        chats.forEach { chat ->
-            val id = chat.optLong("id")
-            val last = store.chatPreview(bot.getLong("id"), id, previous?.get(id))
-            if (last != null) listPreviews[id] = last
+        adapter.list.adapter = adapter
+        adapter.restore()
+    }
+
+    // Telegram DialogsActivity: preserve the visible dialog and its relative top (docs/telegram).
+    private inner class DialogAdapter(private val bot: JSONObject) : BaseAdapter() {
+        private val botId = bot.getLong("id")
+        private var chats = store.chats(botId)
+        private val previews = android.util.LruCache<Long, Store.ChatPreview>(64)
+        val list = ListView(this@MainActivity).apply {
+            divider = null
+            setBackgroundColor(SURFACE)
+            setPadding(0, 0, 0, dp(92))
+            clipToPadding = false
+            isSaveEnabled = false
+            itemsCanFocus = true
+        }
+
+        override fun getCount() = chats.size
+        override fun getItem(position: Int) = chats[position]
+        override fun getItemId(position: Int) = getItem(position).getLong("id")
+        override fun hasStableIds() = true
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val chat = getItem(position)
+            val id = getItemId(position)
+            val last = store.chatPreview(botId, id, previews.get(id))
+            if (last == null) previews.remove(id) else previews.put(id, last)
             val topic = last?.thread ?: 0L
             val preview = (if (last?.outgoing == true) "אתם: " else "") +
                 (if (topic > 0) "‎#$topic · " else "") +
                 (last?.text?.ifBlank { null } ?: chatKindLabel(chat))
-            content.addView(listRow(chatTitle(chat), preview, id,
-                last?.let { msgClock(it.date) }, action = { showChat(bot, chat, threadId = topic) }, more = { chatActions(bot, chat) }))
+            val row = convertView as? DialogRow ?: DialogRow()
+            row.bind(chatTitle(chat), preview, id, last?.let { msgClock(it.date) },
+                action = { if (dialogs === this) showChat(bot, chat, threadId = topic) },
+                options = { if (dialogs === this) chatActions(bot, chat) })
+            return row
         }
-        listPosition?.let { position ->
-            content.post {
-                if (root === content) (content.parent as ScrollView).scrollTo(0, position.resolve(content))
-            }
+
+        fun restore() {
+            val anchor = listPosition ?: return
+            val index = chats.indexOfFirst { it.optLong("id") == anchor.id }
+            val target = if (index >= 0) index + list.headerViewsCount else anchor.index.coerceIn(0, count)
+            list.setSelectionFromTop(target, anchor.offset)
+        }
+
+        fun refresh() {
+            if (!store.isCurrent(bot)) { showBots(); return }
+            val updated = store.chats(botId)
+            if (updated.isEmpty() != chats.isEmpty()) { showChats(bot); return }
+            captureList()
+            chats = updated
+            notifyDataSetChanged()
+            restore()
         }
     }
 
@@ -824,7 +897,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         captureList()
         root = null
         connectionLabels.clear()
-        listPreviews = mutableMapOf()
+        dialogs = null
         currentBot = bot
         currentChat = null
         activeComposer = null

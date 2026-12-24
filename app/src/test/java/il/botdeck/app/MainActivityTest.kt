@@ -144,6 +144,7 @@ class MainActivityTest {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         fun views() = controller.get().window.decorView.tree()
         fun clickRow(label: String) {
+            shadowOf(Looper.getMainLooper()).idleFor(40, TimeUnit.MILLISECONDS)
             val row = views().filterIsInstance<TextView>().first { it.text.toString() == label }
             generateSequence<View>(row) { it.parent as? View }.first { it.isClickable }.performClick()
         }
@@ -189,6 +190,7 @@ class MainActivityTest {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         fun views() = controller.get().window.decorView.tree()
         fun row(label: String) {
+            shadowOf(Looper.getMainLooper()).idleFor(40, TimeUnit.MILLISECONDS)
             val text = views().filterIsInstance<TextView>().first { it.text.toString() == label }
             generateSequence<View>(text) { it.parent as? View }.first { it.isClickable }.performClick()
         }
