@@ -2308,7 +2308,35 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
-    private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null, confirmed: SubmittedMessage? = null) {
+    private fun reviewWarning(bot: JSONObject, chat: JSONObject, owner: Composer, message: SubmittedMessage,
+                              action: String, generation: Long) {
+        fun current() = !isFinishing && !isDestroyed && owner === draft && currentBot === bot &&
+            currentChat === chat && owner.chatId == chat.optLong("id") &&
+            owner.revision == bot.optString("credential_revision") && store.isCurrent(bot)
+        if (!current()) return
+        val target = buildString {
+            appendLine(managementIdentity("בוט", bot.optString("name"), bot.getLong("id")))
+            appendLine(managementIdentity("שיחה", chatTitle(chat), owner.chatId))
+            if (chat.isForum()) appendLine(if (owner.threadId == 0L) "נושא כללי" else "נושא ‎#${owner.threadId}")
+            append(action)
+        }
+        val effect = if (message.isUpload) "האזהרה משותפת לכל ההעלאות מסוג זה ביעד הזה."
+            else "תוסר רק האזהרה של הבקשה המדויקת הזאת."
+        var used = false
+        dialog("הסרת אזהרה מקומית", form(tv(target), tv("$effect לא תישלח הודעה. " +
+            "בפעם הבאה ייתכן שלא תופיע אזהרת כפילות. יש להסיר רק לאחר בדיקת התוצאה בטלגרם.")),
+            "בדקתי, הסר אזהרה", true) {
+            if (used || !current()) return@dialog
+            used = true
+            app.dismissWarning(bot.getLong("id"), owner.scope, message, generation) { removed ->
+                if (current()) toast(if (removed) "האזהרה הוסרה במכשיר. לא נשלחה הודעה."
+                    else "האזהרה לא הוסרה. יש לבדוק שוב לאחר סיום פעולות פעילות.")
+            }
+        }
+    }
+
+    private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null,
+                         confirmed: SubmittedMessage? = null, reviewOnly: Boolean = false) {
         val text = textIn.text.toString()
         if (text.isBlank() && extra == null) return
         val owner = draft
@@ -2333,27 +2361,48 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         } else owner.parseMode?.let { params.put("parse_mode", it) }
         extra?.keys()?.forEach { params.put(it, extra.opt(it)) }
         val submitted = SubmittedMessage(text, edit?.optLong("id"), params)
+        val action = if (edit == null) "הודעת הטקסט שבטיוטה" else "עריכת הודעה ‎#${edit.getLong("id")}"
+        if (reviewOnly) {
+            val generation = app.warningGeneration
+            val version = owner.position.version
+            bgTask {
+                val exact = store.retryLedger.snapshot(owner.revision).exact(owner.scope, submitted)
+                post {
+                    if (owner !== draft || edit !== owner.edit || version != owner.position.version) return@post
+                    if (exact) reviewWarning(bot, chat, owner, submitted, action, generation)
+                    else toast("לא נמצאה אזהרה שתואמת לטיוטה ולאפשרויות השליחה הנוכחיות")
+                }
+                null
+            }
+            return
+        }
         if (confirmed != null) {
             if (confirmed.sameRequest(submitted)) deliverMessage(bot, chat, textIn, submitted, params, prompt = null)
             return
         }
         val version = owner.position.version
-        deliverMessage(bot, chat, textIn, submitted, params) {
+        deliverMessage(bot, chat, textIn, submitted, params) { exact ->
             if (owner !== draft || edit !== owner.edit || owner.position.version != version) return@deliverMessage
             val question = if (edit == null) "ייתכן שההודעה כבר נשלחה. לשלוח שוב?" else "ייתכן שהעריכה נשמרה. לנסות שוב?"
             var consumed = false
-            menu(question, listOf("ניסיון חוזר" to {
+            val generation = app.warningGeneration
+            val items = mutableListOf<Pair<String, () -> Unit>>("ניסיון חוזר" to {
                 if (!consumed && owner === draft && edit === owner.edit && owner.position.version == version) {
                     consumed = true
                     sendText(bot, chat, textIn, extra, confirmed = submitted)
                 }
-            }))
+            })
+            if (exact) items.add("הסרת אזהרה ללא שליחה" to {
+                if (owner.position.version == version && edit === owner.edit)
+                    reviewWarning(bot, chat, owner, submitted, action, generation)
+            })
+            menu(question, items)
         }
     }
 
     // Only the explicit retry callbacks may omit the prompt.
     private fun deliverMessage(bot: JSONObject, chat: JSONObject, field: ComposerField,
-                               submitted: SubmittedMessage, params: JSONObject, prompt: (() -> Unit)?) {
+                               submitted: SubmittedMessage, params: JSONObject, prompt: ((Boolean) -> Unit)?) {
         val owner = field.owner
         val extra = submitted.extra
         val edit = params.has("message_id")
@@ -2366,16 +2415,16 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val ledger = store.retryLedger
             val storageFailure = "לא ניתן לשמור את מצב השליחה במכשיר"
             if (prompt != null) {
-                val warn = try {
-                    ledger.snapshot(scope.credential).needsConfirmation(scope, submitted)
+                val snapshot = try {
+                    ledger.snapshot(scope.credential)
                 } catch (_: Exception) {
                     app.finishSend(attempt, MessageResult(false, "הבקשה לא נשלחה. $storageFailure"))
                     return@thread
                 }
-                if (warn) {
+                if (snapshot.needsConfirmation(scope, submitted)) {
                     app.requestRetry(attempt) {
                         if (!isFinishing && !isDestroyed && field === activeInput && owner === draft &&
-                            chatSearch == null && store.isCurrent(bot)) prompt()
+                            chatSearch == null && store.isCurrent(bot)) prompt(snapshot.exact(scope, submitted))
                     }
                     return@thread
                 }
@@ -2745,6 +2794,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private fun confirmFile(bot: JSONObject, chat: JSONObject, owner: Composer, file: ChosenFile) {
+        val generation = app.warningGeneration
         thread {
             val warning = runCatching { store.retryLedger.uploadWarning(owner.scope, file.type) }
             post {
@@ -2760,13 +2810,13 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     toast("הקובץ לא נשלח. $detail")
                     return@post
                 }
-                presentFileConfirmation(bot, chat, owner, file, prior)
+                presentFileConfirmation(bot, chat, owner, file, prior, generation)
             }
         }
     }
 
     private fun presentFileConfirmation(bot: JSONObject, chat: JSONObject, owner: Composer, file: ChosenFile,
-                                        prior: Boolean) {
+                                        prior: Boolean, generation: Long) {
         fun discard() {
             if (owner.chosenFile === file) owner.chosenFile = null
         }
@@ -2783,6 +2833,14 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         fileConfirmation?.dismiss()
         fileConfirmation = AlertDialog.Builder(this).setCustomTitle(title).setView(ScrollView(this).apply { addView(summary) })
             .setOnDismissListener { if (fileConfirmation === it) fileConfirmation = null }
+            .apply {
+                if (prior) setNeutralButton("הסר אזהרה") { _, _ ->
+                    if (owner.chosenFile === file) {
+                        discard()
+                        reviewWarning(bot, chat, owner, SubmittedMessage.forUpload(file.type), file.type.title, generation)
+                    }
+                }
+            }
             .setNegativeButton("ביטול") { _, _ -> discard() }
             .setOnCancelListener { discard() }
             .setPositiveButton(if (prior) "שליחה נוספת" else "שליחה") { _, _ ->
@@ -3098,6 +3156,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (owner.chatId == cid && currentChat === chat) items.add("הודעה מתוזמנת" to {
             if (owner === draft) scheduledMessage(bot, chat)
         })
+        if (owner.chatId == cid && currentChat === chat && !activeInput?.text.isNullOrBlank())
+            items.add("בדיקת אזהרה לטיוטה ללא שליחה" to {
+                if (owner === draft) activeInput?.let { sendText(bot, chat, it, reviewOnly = true) }
+            })
         if (chat.optString("type") in setOf("group", "supergroup", "channel")) {
             items.add("הרשאות הבוט" to {
                 if (draft === owner && currentBot === bot && store.isCurrent(bot)) showPermissions(bot, chat, access)
@@ -3587,16 +3649,21 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val params = owner.parameters()
         fields.keys().forEach { params.put(it, fields.get(it)) }
         val submitted = SubmittedMessage(fields.toString(), null, params, type)
-        deliverMessage(bot, chat, field, submitted, params) {
+        deliverMessage(bot, chat, field, submitted, params) { exact ->
             if (!current()) return@deliverMessage
             var consumed = false
-            menu("ייתכן שההודעה כבר נשלחה. לשלוח שוב?", listOf("ניסיון חוזר" to {
+            val generation = app.warningGeneration
+            val items = mutableListOf<Pair<String, () -> Unit>>("ניסיון חוזר" to {
                 if (!consumed) {
                     consumed = true
                     if (current()) deliverMessage(bot, chat, field, submitted, params, prompt = null)
                     else toast("ההודעה לא נשלחה. היעד או מצב השליחה השתנו")
                 }
-            }))
+            })
+            if (exact) items.add("הסרת אזהרה ללא שליחה" to {
+                if (current()) reviewWarning(bot, chat, owner, submitted, type.title, generation)
+            })
+            menu("ייתכן שההודעה כבר נשלחה. לשלוח שוב?", items)
         }
     }
 

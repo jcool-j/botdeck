@@ -45,8 +45,40 @@ internal open class BotDeckApp : Application() {
     private val pending = mutableMapOf<SendScope, SendAttempt>()
     fun pendingSend(owner: Composer) = pending[owner.scope]
 
-    fun beginSend(attempt: SendAttempt): Boolean =
-        pending.putIfAbsent(attempt.owner.scope, attempt) == null
+    // A new send (even an identical retry that has already finished) invalidates
+    // open removal dialogs. Reserve its scope until the local transaction ends.
+    var warningGeneration = 0L
+        private set
+    private val dismissing = mutableSetOf<SendScope>()
+
+    fun beginSend(attempt: SendAttempt): Boolean {
+        val scope = attempt.owner.scope
+        if (scope in dismissing || pending.putIfAbsent(scope, attempt) != null) return false
+        warningGeneration++
+        return true
+    }
+
+    fun dismissWarning(botId: Long, scope: SendScope, message: SubmittedMessage, generation: Long,
+                       done: (Boolean) -> Unit) {
+        if (generation != warningGeneration || scope in pending || !dismissing.add(scope)) {
+            done(false)
+            return
+        }
+        warningGeneration++
+        kotlin.concurrent.thread {
+            val removed = try {
+                synchronized(store) {
+                    store.isCurrentCredential(botId, scope.credential) &&
+                        store.chats(botId).any { it.optLong("id") == scope.chat } &&
+                        store.retryLedger.dismiss(scope, message)
+                }
+            } catch (_: Exception) { false }
+            ui.post {
+                dismissing.remove(scope)
+                done(removed)
+            }
+        }
+    }
 
     fun requestRetry(attempt: MessageAttempt, prompt: () -> Unit) {
         ui.post {

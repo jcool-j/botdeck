@@ -2115,6 +2115,63 @@ class FeaturesTest {
         assertFalse(app.store.retryLedger.uploadWarning(scope, UploadType.PHOTO))
     })
 
+    @Test fun draftReviewOnlyRemovesAfterConfirmationAndNeverSends() = runScreen(::conversation, {
+        openConversation()
+        val scope = SendScope(app.store.bots().single().getString("credential_revision"), 22, 0)
+        val db = app.store.retryLedger
+        val original = SubmittedMessage("בדיקה", null, messageParameters(22, false, 0).put("text", "בדיקה"))
+        db.claim(scope, original, false)
+        typeQuery("בדיקה")
+        fun review() {
+            control("פעולות צ'אט").performClick()
+            await { dialog()?.isShowing == true && dialog().listView != null }
+            choose("בדיקת אזהרה לטיוטה")
+            await { mediaLabel("הסרת אזהרה מקומית") != null }
+        }
+        review()
+        dialog().getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(db.snapshot(scope.credential).exact(scope, original))
+        review()
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { !db.snapshot(scope.credential).exact(scope, original) }
+        assertEquals("בדיקה", findField().text.toString())
+        assertEquals(0, app.textWrites.get())
+    })
+
+    @Test fun clearPhotoWarningWithoutReadingOrUploading() = runScreen(::conversation, {
+        openConversation()
+        val scope = SendScope(app.store.bots().single().getString("credential_revision"), 22, 0)
+        val db = app.store.retryLedger
+        db.claim(scope, SubmittedMessage.forUpload(UploadType.PHOTO), false)
+        db.claim(scope, SubmittedMessage.forUpload(UploadType.AUDIO), false)
+        val unread = choosePhoto("pixels")
+        dialog().getButton(AlertDialog.BUTTON_NEUTRAL).performClick()
+        await { mediaLabel("הסרת אזהרה מקומית") != null }
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { !db.uploadWarning(scope, UploadType.PHOTO) }
+        assertTrue(db.uploadWarning(scope, UploadType.AUDIO))
+        assertEquals(6, unread.available())
+        assertEquals(0, app.uploadWrites.get())
+    })
+
+    @Test fun activeAndReplacedAttemptsBlockStaleRemoval() = runScreen(::conversation, {
+        openConversation()
+        val owner = Composer(app.store.bots().single().getString("credential_revision"), 22)
+        val marker = SubmittedMessage.forUpload(UploadType.PHOTO)
+        app.store.retryLedger.claim(owner.scope, marker, false)
+        val before = app.warningGeneration
+        val attempt = UploadAttempt(owner, null)
+        assertTrue(app.beginSend(attempt))
+        var refused = 0
+        app.dismissWarning(7, owner.scope, marker, app.warningGeneration) { if (!it) refused++ }
+        app.finishUpload(attempt, UploadResult("בוטל"))
+        await { app.pendingSend(owner) == null }
+        app.dismissWarning(7, owner.scope, marker, before) { if (!it) refused++ }
+        assertEquals(2, refused)
+        assertTrue(app.store.retryLedger.uploadWarning(owner.scope, UploadType.PHOTO))
+    })
+
     @Test fun failedUploadClaimStopsBeforeMultipartAndKeepsDraft() = runScreen(::conversation, {
         openConversation()
         typeQuery("טיוטה")

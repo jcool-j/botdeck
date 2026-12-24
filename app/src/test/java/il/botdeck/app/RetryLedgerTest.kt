@@ -121,8 +121,11 @@ class RetryLedgerTest {
             assertTrue(snapshot.needsConfirmation(scope, request(1)))
             assertTrue(snapshot.needsConfirmation(scope, request(255)))
             assertTrue(db.uploadWarning(scope, UploadType.PHOTO))
-            db.finish(scope, marker, false, MessageResult(true))
+            assertFalse(db.dismiss(scope.copy(topic = scope.topic + 1), marker))
+            assertTrue(db.dismiss(scope, marker))
+            assertFalse(db.dismiss(scope, marker))
             assertTrue(db.claim(scope, audio, false))
+            assertTrue(db.snapshot(scope.credential).exact(scope, request(255)))
         }
     }
 

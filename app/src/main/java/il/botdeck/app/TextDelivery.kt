@@ -53,6 +53,8 @@ internal class SubmittedMessage(payload: String, private val editId: Long?, para
 // One snapshot per credential revision. A different reply or formatting option
 // still requires confirmation, but its success cannot clear another request.
 internal class MessageRetries(private val unresolved: MutableSet<String> = mutableSetOf()) {
+    fun exact(scope: SendScope, submitted: SubmittedMessage) = submitted.exactKey(scope) in unresolved
+
     fun needsConfirmation(scope: SendScope, submitted: SubmittedMessage): Boolean {
         val prefix = submitted.contentKey(scope) + ":"
         return unresolved.any { it.startsWith(prefix) }

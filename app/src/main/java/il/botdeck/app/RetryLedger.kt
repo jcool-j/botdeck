@@ -89,6 +89,10 @@ internal class RetryLedger(
         change(scope.credential) { it.remove(message.exactKey(scope)) }
     }
 
+    // Only an exact match can be removed, never a content prefix or an entire scope.
+    fun dismiss(scope: SendScope, message: SubmittedMessage): Boolean =
+        change(scope.credential) { it.remove(message.exactKey(scope)) }
+
     fun forget(revision: String) {
         if (context.getDatabasePath(NAME).exists())
             writableDatabase.delete("retries", "revision=?", arrayOf(revision))
