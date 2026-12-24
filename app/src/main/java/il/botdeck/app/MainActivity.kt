@@ -260,6 +260,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val bot = currentBot ?: return null
         captureList()
         devicePanel?.capture()
+        rememberInput()
         val active = draft.takeIf { currentChat != null }
         return RetainedScreen(bot.getString("credential_revision"), listPosition, active,
             if (active != null) root?.let(::readingPosition) else null, deviceState)
@@ -394,7 +395,28 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             .apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
         setOnClickListener { onClick() }
     }
-    private class ComposerField(context: android.content.Context) : EditText(context) {
+    private fun rememberInput() {
+        val field = activeInput as? ComposerField ?: return
+        if (field.owner !== draft || chatSearch != null || !field.isEnabled || field.selectionStart < 0) return
+        field.position.apply {
+            start = field.selectionStart
+            end = field.selectionEnd
+            focus = field.hasFocus()
+        }
+    }
+
+    private class ComposerField(context: android.content.Context, val owner: Composer) : EditText(context) {
+        val position = owner.position
+        var renderDelivery: (() -> Unit)? = null
+
+        // Follow Telegram ChatActivityEnterView.setFieldFocused: respect touch exploration.
+        fun restorePosition() {
+            if (position.focus && context.getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+                    ?.isTouchExplorationEnabled != true) requestFocus()
+            fun offset(index: Int) = if (index < 0) length() else index.coerceAtMost(length())
+            setSelection(offset(position.start), offset(position.end))
+        }
+
         var cursorChanged: (() -> Unit)? = null
         override fun onSelectionChanged(start: Int, end: Int) {
             super.onSelectionChanged(start, end)
@@ -1199,7 +1221,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         draft.reply = message
         draft.edit = null
         restoreChatPosition(bot, chat)
-        activeInput?.requestFocus()
+        draft.writing.focus = true
+        (activeInput as? ComposerField)?.takeIf { it.isEnabled }?.restorePosition()
     }
 
     private fun chooseQuote(bot: JSONObject, chat: JSONObject, m: JSONObject) {
@@ -1556,6 +1579,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                          resumeAt: ReadingPosition? = null) {
         val sameChat = currentBot?.optLong("id") == bot.optLong("id") && currentChat?.optLong("id") == chat.optLong("id")
         if (keepScroll && sameChat) { root?.let { renderMessages(bot, chat, it, false) }; return }
+        if (sameChat) rememberInput()
         if (!sameChat) {
             captureList()
             draft = Composer(bot.getString("credential_revision"), chat.getLong("id"),
@@ -1605,7 +1629,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (showingContext) outer.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(SURFACE)
             setPaddingRelative(dp(14), 0, dp(4), 0)
-            val reply = draft.reply
+            val reply = draft.reply.takeIf { draft.edit == null }
             val snippet = reply?.optJSONObject("selection")?.optString("quote") ?: reply?.optString("text")
             addView(tv(if (draft.edit != null) "עריכת הודעה" else "תגובה: ${snippet?.take(100)}", 14f, TEAL, true).apply {
                 minimumHeight = dp(48)
@@ -1614,7 +1638,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 leading(if (draft.edit == null) R.drawable.tg_menu_reply else R.drawable.tg_msg_edit)
                 setPaddingRelative(0, dp(6), dp(6), dp(6)); maxLines = 2; ellipsize = TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(iconButton("close", "בטל תשובה או עריכה", MUTED) { draft.reply = null; draft.edit = null; restoreChatPosition(bot, chat) })
+            addView(iconButton("close", "בטל תשובה או עריכה", MUTED) {
+                if (draft.edit != null) draft.edit = null else draft.reply = null
+                restoreChatPosition(bot, chat)
+            })
         })
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
@@ -1622,7 +1649,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             setPadding(dp(6), dp(5), dp(6), dp(6))
             gravity = Gravity.BOTTOM
         }
-        val field = ComposerField(this)
+        val field = ComposerField(this, draft)
         val textIn = input("כתוב הודעה…", multi = true, field = field).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             minLines = 1; maxLines = 5; minimumHeight = dp(48)
@@ -1631,8 +1658,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             (layoutParams as LinearLayout.LayoutParams).apply { marginStart = dp(5); marginEnd = dp(5) }
             val owner = draft
             val edit = owner.edit
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            imeOptions = imeOptions or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             setText(if (edit == null) owner.text else owner.editText)
-            setSelection(length())
         }
         activeInput = textIn
         val mentions = mentionPanel(bot, chat, field, outer)
@@ -1646,13 +1675,46 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         bar.addView(attach); bar.addView(textIn); bar.addView(send)
         bar.addView(notice, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar.addView(retry)
-        outer.addView(bar)
+        val status = tv("", 14f, INK, true).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPaddingRelative(dp(16), dp(7), dp(16), dp(7))
+        }
+        val dismiss = iconButton("close", "הסתרת מצב השליחה", MUTED) {
+            field.owner.deliveryNotice = null
+            field.renderDelivery?.invoke()
+        }
+        val banner = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(SURFACE)
+            addView(status, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(dismiss)
+        }
+        outer.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(banner)
+            addView(bar)
+        })
+        field.renderDelivery = {
+            val pending = app.pendingText(field.owner)
+            val message = pending ?: field.owner.deliveryNotice
+            send.isEnabled = pending == null
+            send.alpha = if (pending == null) 1f else 0.45f
+            dismiss.visibility = if (pending == null) View.VISIBLE else View.GONE
+            banner.visibility = if (message == null) View.GONE else View.VISIBLE
+            status.text = message.orEmpty()
+        }
+        field.renderDelivery?.invoke()
+        var restored = false
         activeComposer = { access ->
             val canText = access.canSend(SendKind.TEXT)
             val anySend = SendKind.entries.any { it !in setOf(SendKind.REACTION, SendKind.VIDEO_NOTE) && access.canSend(it) }
             textIn.isEnabled = canText
             mentions(access.supportsMentions())
             textIn.visibility = if (canText) View.VISIBLE else View.GONE
+            if (canText && !restored && draft.inChatSearch == null) {
+                restored = true
+                field.restorePosition()
+            }
             send.visibility = if (canText) View.VISIBLE else View.GONE
             attach.visibility = if (anySend && draft.edit == null) View.VISIBLE else View.GONE
             notice.text = when {
@@ -1673,6 +1735,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     private fun enterChatSearch(bot: JSONObject, chat: JSONObject, content: LinearLayout, restoring: Boolean = false) {
         val owner = draft
+        if (!restoring) rememberInput()
         val state = owner.inChatSearch ?: ChatSearchState(readingPosition(content)).also { owner.inChatSearch = it }
         val scroll = content.parent as ScrollView
         val frame = scroll.parent as FrameLayout
@@ -1722,10 +1785,15 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val panel = ChatSearchPanel(store, bot.getLong("id"), owner, state, content, query, count, older, newer,
             clear, { id -> messageView(content, id) }, { restoreWindow(content, it) }) {
             chatSearch = null
-            keyboard?.hideSoftInputFromWindow(query.windowToken, 0)
+            if (!owner.position.focus) keyboard?.hideSoftInputFromWindow(query.windowToken, 0)
             outer.removeView(controls)
             outer.removeView(bar)
             hidden.forEach { it.visibility = View.VISIBLE }
+            val field = activeInput as? ComposerField
+            if (field?.owner === owner && field.isEnabled) {
+                field.restorePosition()
+                field.cursorChanged?.invoke()
+            }
             if (restoring && root === content) loadComposerAccess(bot, chat)
         }
         chatSearch = panel
@@ -1888,6 +1956,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
             override fun afterTextChanged(value: android.text.Editable?) {
                 if (activeInput !== field || owner !== draft) return
+                field.position.version++
                 if (editing) owner.editText = value.toString() else owner.text = value.toString()
                 paintLinks()
                 dismissed = null
@@ -1900,13 +1969,22 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
-    private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null) {
+    private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null, confirmed: Boolean = false) {
         val text = textIn.text.toString()
         if (text.isBlank() && extra == null) return
         val owner = draft
-        if (owner.sending || textIn !== activeInput) return
+        if (textIn !== activeInput || textIn !is ComposerField || !textIn.isEnabled || chatSearch != null ||
+            owner !== textIn.owner || app.pendingText(owner) != null) return
         val edit = owner.edit
-        val reply = owner.reply
+        val submitted = SubmittedText(text, edit?.optLong("id"))
+        if (!confirmed && owner.uncertain == submitted) {
+            val question = if (edit == null) "ייתכן שההודעה כבר נשלחה. לשלוח שוב?" else "ייתכן שהעריכה נשמרה. לנסות שוב?"
+            menu(question, listOf("ניסיון חוזר" to {
+                if (owner === draft && edit === owner.edit && textIn.text.toString() == text)
+                    sendText(bot, chat, textIn, extra, confirmed = true)
+            }))
+            return
+        }
         val params = if (edit == null) owner.parameters() else JSONObject()
             .put("chat_id", owner.chatId).put("message_id", edit.getLong("id"))
         params.put("text", text)
@@ -1924,32 +2002,42 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             params.put("entities", JSONArray(links.sortedBy { it.start }.map { it.entity() }))
         } else owner.parseMode?.let { params.put("parse_mode", it) }
         extra?.keys()?.forEach { params.put(it, extra.opt(it)) }
-        owner.sending = true
-        bgTask {
-            var sent = false
-            try {
+        val attempt = TextAttempt(owner, submitted)
+        if (!app.beginSend(attempt)) return
+        textIn.renderDelivery?.invoke()
+        thread {
+            val result = textResult(edit != null, checkAccess = {
                 val access = requireSend(bot, chat, SendKind.TEXT)
                 if (access.kind == ChatKind.CHANNEL && extra?.optJSONObject("reply_markup")?.has("keyboard") == true)
                     throw ApiException("ערוצים אינם תומכים במקלדת תשובה")
-                val method = if (edit == null) "sendMessage" else "editMessageText"
-                val res = api(bot).callObj(method, params)
-                sent = true
-                updates.saveMessage(bot, res, outgoing = true, sentThread = owner.threadId)
-            } finally {
-                // Use the application dispatcher so a rotation cannot leave a draft permanently busy.
-                app.finishSend(owner, sent, text, edit, reply)
-            }
-            null
+                api(bot)
+            }, submit = { client ->
+                val res = client.callObj(if (edit == null) "sendMessage" else "editMessageText", params)
+                if (res.optLong("message_id") <= 0 || res.optJSONObject("chat")?.optLong("id") != owner.chatId)
+                    throw ApiException("תשובה לא תקינה מטלגרם")
+                res
+            }, save = { updates.saveMessage(bot, it, outgoing = true, sentThread = owner.threadId) })
+            app.finishSend(attempt, result)
         }
     }
 
     override fun onSent(owner: Composer) {
-        if (draft !== owner || isFinishing || isDestroyed) return
+        if (draft.scope != owner.scope || isFinishing || isDestroyed) return
         val bot = currentBot ?: return
         val chat = currentChat ?: return
-        if (owner.edit == null && owner.reply == null) {
-            if (showingContext) showChat(bot, chat)
-            else if (owner.text.isEmpty()) activeInput?.text?.clear()
+        val field = activeInput as? ComposerField ?: return
+        if (draft !== owner) {
+            // Returning to the same topic while a write is in flight creates a fresh draft.
+            draft.deliveryNotice = owner.deliveryNotice
+            owner.uncertain?.let { draft.uncertain = it }
+            field.renderDelivery?.invoke()
+            return
+        }
+        field.renderDelivery?.invoke()
+        if (field.position !== owner.position || showingContext != (owner.reply != null || owner.edit != null)) {
+            showChat(bot, chat, resumeAt = root?.let(::readingPosition))
+        } else if (owner.edit == null && owner.text.isEmpty() && field.length() > 0) {
+            field.text.clear()
         }
     }
 
@@ -2272,9 +2360,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val canEdit = m.optBoolean("outgoing") && m.optString("raw_text").isNotEmpty() && access.canSend(SendKind.TEXT)
             if (canEdit) items.add("עריכה" to {
                 draft.edit = m
+                draft.editing = FieldPosition(focus = true)
                 draft.editText = m.optString("raw_text")
                 draft.editMentions = mentionLinks(draft.editText, m.optJSONArray("mention_links"))
-                draft.reply = null
                 restoreChatPosition(bot, chat)
             })
             if (access.allows(ChatOp.PIN) && !m.optBoolean("service")) {
@@ -2311,8 +2399,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     post {
                         if (activeWallpaperChat() == wallpaperChat(bot, chat)) {
                             if (draft.reply?.optLong("id") == id || draft.edit?.optLong("id") == id) {
-                                draft.reply = null
-                                draft.edit = null
+                                if (draft.reply?.optLong("id") == id) draft.reply = null
+                                if (draft.edit?.optLong("id") == id) draft.edit = null
                                 showChat(bot, chat)
                             } else showChat(bot, chat, keepScroll = true)
                         }

@@ -42,6 +42,8 @@ internal class OfflineApp : BotDeckApp() {
     val uploads = java.util.concurrent.CopyOnWriteArrayList<String>()
     val polls = AtomicInteger()
     val sends = AtomicInteger()
+    @Volatile var offline = false
+    @Volatile var sendFailure: String? = null
     val sending = CountDownLatch(1)
     val releaseSend = CountDownLatch(1)
     val polling = CountDownLatch(1)
@@ -64,6 +66,7 @@ internal class OfflineApp : BotDeckApp() {
                 }
                 "getChat" -> {
                     accesses.incrementAndGet()
+                    if (offline) throw java.io.IOException("private")
                     if (JSONObject(body.toString("UTF-8")).optLong("chat_id") == -100L)
                         """{"ok":true,"result":{"id":-100,"type":"supergroup","is_forum":true}}"""
                     else """{"ok":true,"result":{"id":22,"type":"private","has_protected_content":$protectChat}}"""
@@ -90,7 +93,8 @@ internal class OfflineApp : BotDeckApp() {
                     sends.incrementAndGet()
                     sending.countDown()
                     releaseSend.await(10, TimeUnit.SECONDS)
-                    if (params.optLong("chat_id") == -100L)
+                    if (sendFailure == "disconnect") throw java.io.IOException("private")
+                    sendFailure ?: if (params.optLong("chat_id") == -100L)
                         """{"ok":true,"result":{"message_id":55,"chat":{"id":-100,"type":"supergroup","is_forum":true},"text":"reply"}}"""
                     else """{"ok":true,"result":{"message_id":3,"chat":{"id":22},"text":"fixture"}}"""
                 }

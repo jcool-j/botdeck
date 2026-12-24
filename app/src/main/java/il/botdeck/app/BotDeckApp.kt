@@ -35,16 +35,18 @@ internal open class BotDeckApp : Application() {
             { revision, status -> ui.post { listener?.onConnection(revision, status) } })
     }
 
-    fun finishSend(owner: Composer, sent: Boolean, text: String, edit: org.json.JSONObject?, reply: org.json.JSONObject?) {
+    // Only accessed on the main thread, including after a rotation or reopening a topic.
+    private val pending = mutableMapOf<SendScope, TextAttempt>()
+    fun pendingText(owner: Composer) = pending[owner.scope]?.pending
+
+    fun beginSend(attempt: TextAttempt): Boolean =
+        pending.putIfAbsent(attempt.owner.scope, attempt) == null
+
+    fun finishSend(attempt: TextAttempt, result: TextResult) {
         ui.post {
-            owner.sending = false
-            if (!sent) return@post
-            if (edit == null && owner.text == text) {
-                owner.text = ""
-                owner.mentions = emptyList()
-            }
-            if (owner.edit === edit && owner.editText == text) owner.edit = null
-            if (owner.reply === reply) owner.reply = null
+            val owner = attempt.owner
+            if (!pending.remove(owner.scope, attempt)) return@post
+            attempt.finish(result)
             listener?.onSent(owner)
         }
     }

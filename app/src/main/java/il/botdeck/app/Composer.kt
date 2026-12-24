@@ -14,7 +14,12 @@ internal class Composer(val revision: String, val chatId: Long, val threadId: Lo
     var edit: JSONObject? = null
     var parseMode: String? = null
     var silent = false
-    var sending = false
+    val scope = SendScope(revision, chatId, threadId)
+    val writing = FieldPosition()
+    var editing = FieldPosition()
+    val position get() = if (edit == null) writing else editing
+    var deliveryNotice: String? = null
+    var uncertain: SubmittedText? = null
     // One local return point per active credential/chat/topic, never sent to Telegram.
     var returnMessageId: Long? = null
     val window = MessageWindow()

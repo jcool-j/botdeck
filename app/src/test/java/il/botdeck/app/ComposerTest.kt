@@ -5,6 +5,42 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ComposerTest {
+    @Test fun textOutcomesKeepAmbiguousTransportSeparateFromRejectionAndFailedLocalSave() {
+        val api = TelegramApi("7:fixture") { error("No network") }
+        for (code in listOf(400, 408, 502)) {
+            val ambiguous = textResult(false, { api }, { throw ApiException("private", code) }, { fail() })
+            assertTrue(ambiguous.uncertain)
+            assertFalse(ambiguous.accepted)
+            assertFalse(ambiguous.notice!!.contains("private"))
+        }
+        val rejected = textResult(true, { api }, { throw ApiException("private", 429, 32, true) }, { fail() })
+        assertFalse(rejected.uncertain)
+        assertFalse(rejected.accepted)
+        assertTrue(rejected.notice!!.contains("32"))
+        val savedRemotely = textResult(false, { api }, { JSONObject() }, { error("private") })
+        assertTrue(savedRemotely.accepted)
+        assertFalse(savedRemotely.uncertain)
+        assertTrue(savedRemotely.notice!!.contains("השמירה במכשיר נכשלה"))
+    }
+
+    @Test fun sendsAreScopedAndAnOlderEditCannotClearANewSession() {
+        val owner = Composer("a", -22, 4)
+        assertNotEquals(owner.scope, Composer("b", -22, 4).scope)
+        assertNotEquals(owner.scope, Composer("a", -21, 4).scope)
+        assertNotEquals(owner.scope, Composer("a", -22, 5).scope)
+        assertEquals(owner.scope, Composer("a", -22, 4).scope)
+        val message = JSONObject().put("id", 9)
+        owner.edit = message
+        owner.text = "טיוטה"
+        owner.reply = JSONObject().put("id", 8)
+        val attempt = TextAttempt(owner, SubmittedText("תיקון", 9L))
+        owner.editing = FieldPosition()
+        attempt.finish(TextResult(true))
+        assertSame(message, owner.edit)
+        assertEquals(8, owner.reply!!.getInt("id"))
+        assertEquals("טיוטה", owner.text)
+    }
+
     @Test fun quoteUsesExactUtf16OffsetAndClipsOnlyPermittedEntities() {
         val original = JSONObject().put("id", 31).put("raw_text", "🎈אבג דהו")
         original.replySource(JSONObject("""{"entities":[{"type":"bold","offset":2,"length":3},

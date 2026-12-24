@@ -102,6 +102,16 @@ geometry and avatar styling. MessageRows.kt is BotDeck's own local update
 algorithm for the existing ReplyCell and TelegramBubble views. There are no
 new assets, client dependencies, history requests or persistent caches.
 
+## Composer focus and explicit sends (2026-12-24)
+
+BotDeck adapts the touch-exploration guard in
+[ChatActivityEnterView.setFieldFocused](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/Components/ChatActivityEnterView.java#L15253-L15283).
+See also its editing flow around line 14525 and confirmation callback around
+lines 11769–11795. The composer reuses the existing Telegram send, edit and
+close artwork. BotDeck's selection snapshots, scoped in-flight lock, Hebrew
+live region and handling of ambiguous Bot API writes are local implementations.
+No additional assets, account code, server drafts or delivery receipts were imported.
+
 ## Offline previews
 
 These are Robolectric API 34 native renders of the activity content at 390 × 790 mdpi,

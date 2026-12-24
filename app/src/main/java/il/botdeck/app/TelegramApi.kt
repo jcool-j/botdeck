@@ -8,7 +8,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 
-class ApiException(msg: String, val code: Int? = null, val retryAfter: Int? = null) : Exception(msg)
+class ApiException(msg: String, val code: Int? = null, val retryAfter: Int? = null, val rejected: Boolean = false) : Exception(msg)
 
 // Keep raw protocol details for internal classification only.
 internal fun ApiException.displayMessage(): String = when (code) {
@@ -139,7 +139,10 @@ internal class TelegramApi(
             val error = json.optInt("error_code", code)
             val retry = json.optJSONObject("parameters")?.optInt("retry_after")?.takeIf { it > 0 }
             val message = retry?.let { "יש להמתין $it שניות לפני ניסיון נוסף" } ?: "$desc ($error)"
-            throw ApiException(message, error, retry)
+            // A proxy error, timeout or malformed body cannot rule out a completed write.
+            val rejected = json.opt("ok") == false && json.opt("error_code") is Number &&
+                error in 400..499 && error != 408 && (success || code == error)
+            throw ApiException(message, error, retry, rejected)
         }
         if (json.isNull("result")) invalid()
         return json.get("result")

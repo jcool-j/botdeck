@@ -846,6 +846,125 @@ class FeaturesTest {
         assertFalse(app.sentBodies.single().has("entities"))
     })
 
+    @Test @Config(qualifiers = "en-rUS-w360dp-h620dp")
+    fun replyEditAndSearchRestoreSeparateSelectionsAndFocus() = runScreen(::conversation, { controller ->
+        openConversation()
+        val draft = "🎈טיוטה בעברית"
+        findField().apply { requestFocus(); setText(draft); setSelection(2, 7) }
+        fun checkDraft() {
+            assertTrue(findField().hasFocus())
+            assertFalse(findField().isSaveEnabled)
+            assertEquals(draft, findField().text.toString())
+            assertEquals(2, findField().selectionStart)
+            assertEquals(7, findField().selectionEnd)
+        }
+        drag(label("הודעה 2 לדוגמה").parent as ReplyCell, 70, 0)
+        await { views().any { it.contentDescription == "בטל תשובה או עריכה" } }
+        checkDraft()
+        (label("הודעה 9 לדוגמה").parent as ReplyCell).performLongClick()
+        await { dialog()?.isShowing == true }
+        choose("עריכה")
+        findField().apply { setText("תיקון נפרד"); setSelection(3) }
+        control("חיפוש בשיחה").performClick()
+        findText("לדוגמה")
+        waitForCount("1 מתוך 25")
+        controller.recreate()
+        activity = controller.get()
+        waitForCount("1 מתוך 25")
+        control("סגירת החיפוש").performClick()
+        await { views().filterIsInstance<EditText>().any { it.isShown && it.isEnabled } }
+        assertTrue(findField().hasFocus())
+        assertEquals("תיקון נפרד", findField().text.toString())
+        assertEquals(3, findField().selectionStart)
+        control("בטל תשובה או עריכה").performClick()
+        assertTrue(label("תגובה: הודעה 2").isShown)
+        checkDraft()
+        control("בטל תשובה או עריכה").performClick()
+        checkDraft()
+        assertEquals(0, app.sends.get())
+    })
+
+    @Test fun ambiguousWriteSurvivesRotationAndRequiresManualConfirmation() = runScreen(::conversation, { controller ->
+        openConversation()
+        app.sendFailure = "disconnect"
+        typeQuery("בדיקה")
+        control("שלח").apply { performClick(); performClick() }
+        await { app.sends.get() == 1 }
+        assertFalse(control("שלח").isEnabled)
+        controller.recreate()
+        activity = controller.get()
+        waitForCount("ממתין לאישור השליחה…")
+        await { views().filterIsInstance<EditText>().any { it.isShown && it.isEnabled } }
+        assertFalse(control("שלח").isEnabled)
+        app.releaseSend.countDown()
+        waitForCount("אין אישור מטלגרם. ייתכן שההודעה נשלחה.")
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE, label("אין אישור מטלגרם").accessibilityLiveRegion)
+        assertEquals("בדיקה", findField().text.toString())
+        assertTrue(control("שלח").isEnabled)
+        control("הסתרת מצב השליחה").performClick()
+        control("שלח").performClick()
+        await { dialog()?.isShowing == true }
+        assertEquals(1, app.sends.get())
+        app.sendFailure = null
+        choose("ניסיון חוזר")
+        await { findField().text.isEmpty() }
+        assertEquals(2, app.sends.get())
+    })
+
+    @Test fun offlinePreflightAndRejectedWriteKeepTextWithoutLeakingServerDetails() = runScreen(::conversation, {
+        openConversation()
+        app.offline = true
+        typeQuery("בדיקה")
+        control("שלח").performClick()
+        await { views().filterIsInstance<TextView>().any { it.isShown && it.text.startsWith("ההודעה לא נשלחה") } }
+        assertEquals(0, app.sends.get())
+        app.offline = false
+        app.sendFailure = """{"ok":false,"error_code":403,"description":"private"}"""
+        app.releaseSend.countDown()
+        control("שלח").performClick()
+        waitForCount("השליחה נדחתה. אין לבוט הרשאה לבצע את הפעולה")
+        assertEquals("בדיקה", findField().text.toString())
+        assertEquals(1, app.sends.get())
+        assertFalse(views().filterIsInstance<TextView>().any { it.text.contains("private") })
+    })
+
+    @Test fun pendingWriteOnlyBlocksItsOwnTopicEvenAfterReturning() = runScreen(::mentionForum, {
+        openMentionForum()
+        typeQuery("לנושא הנוכחי")
+        app.sendFailure = "disconnect"
+        control("שלח").performClick()
+        await { app.sends.get() == 1 }
+        assertEquals(20, app.sentBodies.single().getInt("message_thread_id"))
+        click("בחירת נושא")
+        choose("נושא ‎#10")
+        choose("מעבר נושא")
+        assertTrue(findField().text.isEmpty())
+        assertTrue(control("שלח").isEnabled)
+        assertFalse(views().filterIsInstance<TextView>().any { it.isShown && it.text.startsWith("ממתין לאישור") })
+        click("בחירת נושא")
+        choose("נושא ‎#20")
+        assertFalse(control("שלח").isEnabled)
+        typeQuery("טיוטה אחרת")
+        control("שלח").performClick()
+        app.releaseSend.countDown()
+        waitForCount("אין אישור מטלגרם. ייתכן שההודעה נשלחה.")
+        assertEquals("טיוטה אחרת", findField().text.toString())
+        assertEquals(1, app.sends.get())
+    })
+
+    @Test fun typingTheSameWordsAgainWhilePendingIsANewDraft() = runScreen(::conversation, {
+        openConversation()
+        typeQuery("אותו טקסט")
+        control("שלח").performClick()
+        await { app.sends.get() == 1 }
+        findField().apply { text.clear(); text.append("אותו טקסט"); setSelection(3) }
+        app.releaseSend.countDown()
+        await { control("שלח").isEnabled }
+        assertEquals("אותו טקסט", findField().text.toString())
+        assertEquals(3, findField().selectionStart)
+        assertEquals(1, app.sends.get())
+    })
+
     private fun control(label: String) = views().first { it.isShown && it.contentDescription == label }
     private fun findField() = views().filterIsInstance<EditText>().single { it.isShown }
     private fun findText(value: String) {
