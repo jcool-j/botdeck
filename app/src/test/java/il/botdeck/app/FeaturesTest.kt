@@ -514,6 +514,38 @@ class FeaturesTest {
         assertEquals(0, app.sends.get())
     })
 
+    @Test @Config(qualifiers = "en-rUS-w360dp-h580dp")
+    fun distantReplySurvivesRotationAndLosesReturnAfterOffscreenDeletion() = runScreen({ _ ->
+        app.store.saveChats(7, listOf(JSONObject("""{"id":22,"type":"private","first_name":"ארכיון"}""")))
+        app.store.saveMessages(7, 22, (1..150).map { id ->
+            JSONObject().put("id", id).put("text", "הודעה $id").apply {
+                if (id == 150) put("reply_to", 1)
+            }
+        })
+    }, { controller ->
+        click("Fixture")
+        click("ארכיון")
+        fun layout() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350))
+        layout()
+        tapQuote()
+        layout()
+        assertTrue(returnButton().isShown)
+        controller.recreate()
+        activity = controller.get()
+        layout()
+        assertEquals(1L, views().filterIsInstance<ReplyCell>().first().tag)
+        assertTrue(returnButton().isShown)
+        app.store.deleteMessage(app.store.bots().single(), 22, 150)
+        activity.onChanged(7, 22, false)
+        layout()
+        assertFalse(returnButton().isShown)
+        assertEquals(1L, views().filterIsInstance<ReplyCell>().first().tag)
+        control("חזרה לתחתית השיחה").performClick()
+        layout()
+        assertEquals(149L, views().filterIsInstance<ReplyCell>().last().tag)
+        assertEquals(0, app.sends.get())
+    })
+
     @Test fun removingADayRebindsTheNewGroupEdgeAndKeepsTopicsSeparate() = runScreen({ _ ->
         app.store.saveChats(7, listOf(JSONObject("""{"id":-100,"type":"supergroup","is_forum":true,"title":"קבוצה"}""")))
         app.store.saveMessages(7, -100, (1..40).map { id ->

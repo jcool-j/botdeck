@@ -29,6 +29,9 @@ internal class MessageWindow {
             target >= 0 || (reading >= 0 && reading !in first until end) -> {
                 val center = if (target >= 0) target else reading
                 first = (center - PAGE / 2).coerceIn(0, (size - PAGE).coerceAtLeast(0))
+                // Snap a near-tail destination to the last page instead of hiding
+                // just a few newer rows and losing the live end on the next update.
+                if (size - (first + PAGE) < PAGE / 4) first = (size - PAGE).coerceAtLeast(0)
                 end = (first + PAGE).coerceAtMost(size)
             }
             prepend -> first = (first - PAGE).coerceAtLeast(0)
