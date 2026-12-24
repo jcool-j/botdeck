@@ -1080,8 +1080,28 @@ class FeaturesTest {
         val (method, payload) = app.moderationWrites.single()
         assertEquals("promoteChatMember", method)
         assertEquals(42L, payload.getLong("user_id"))
+        assertTrue(payload.getBoolean("can_manage_chat"))
+        assertFalse(payload.getBoolean("is_anonymous"))
         assertTrue(payload.getBoolean("can_pin_messages"))
         assertFalse(payload.getBoolean("can_delete_messages"))
+    })
+
+    @Test fun titleChangeRequiresTheSameEditableAdministratorAtSubmission() = runScreen(::mentionForum, {
+        app.panelMember = adminFixture(true)
+        app.adminTarget = adminFixture(false).put("custom_title", "הכותרת שלי")
+        openManagementMenu()
+        choose("נהל הרשאות מנהל")
+        dialog().window!!.decorView.tree().filterIsInstance<EditText>().single().setText("42")
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { dialog()?.isShowing == true && dialog().listView != null }
+        choose("כותרת מנהל מותאמת")
+        val editor = dialog().window!!.decorView.tree().filterIsInstance<EditText>().single()
+        assertEquals("הכותרת שלי", editor.text.toString())
+        editor.setText("כותרת חדשה")
+        app.adminTarget!!.put("can_be_edited", false)
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("פרטי המנהל השתנו") == true }
+        assertTrue(app.moderationWrites.isEmpty())
     })
 
     @Test fun changedPromotionIdentityPreventsWrite() = runScreen(::mentionForum, {
@@ -1165,8 +1185,9 @@ class FeaturesTest {
             getJSONObject("user").put("first_name", "Fixture")
         }
         app.panelChat = JSONObject("""{"id":-100,"type":"supergroup","title":"פורום","is_forum":true,
-            "permissions":{"can_send_messages":true,"can_pin_messages":true}}""")
-        app.adminTarget = JSONObject("""{"status":"restricted","is_member":true,
+            "permissions":{"can_send_messages":true,"can_send_media_messages":true,"can_send_photos":true,
+            "can_pin_messages":true}}""")
+        app.adminTarget = JSONObject("""{"status":"restricted","is_member":true,"can_send_media_messages":false,
             "user":{"id":42,"is_bot":false,"first_name":"דנה"}}""").put("until_date", until).apply {
             (SendKind.entries.map { it.permission } + listOf("can_add_web_page_previews", "can_edit_tag",
                 "can_change_info", "can_invite_users", "can_pin_messages", "can_manage_topics"))
@@ -1195,10 +1216,39 @@ class FeaturesTest {
         assertEquals(42L, payload.getLong("user_id"))
         val permissions = payload.getJSONObject("permissions")
         assertFalse(permissions.getBoolean("can_send_messages"))
+        assertFalse(permissions.has("can_send_media_messages"))
         assertFalse(permissions.getBoolean("can_edit_tag"))
         assertTrue(permissions.getBoolean("can_pin_messages"))
         assertTrue(permissions.getBoolean("can_manage_topics"))
         assertTrue(payload.getBoolean("use_independent_chat_permissions"))
+    })
+
+    @Test fun conflictingMediaAliasStopsMuteAtFinalCheck() = runScreen(::mentionForum, {
+        val review = reviewRestrictionDialog(0)
+        app.adminTarget!!.put("can_send_media_messages", true)
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("לא ניתן לאמת את הבוט") == true }
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun unknownChatPermissionStillBlocksReset() = runScreen(::mentionForum, {
+        val review = reviewRestrictionDialog(0, release = true)
+        app.panelChat!!.getJSONObject("permissions").put("can_unknown", true)
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("לא ניתן לאמת את הבוט") == true }
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun resetUsesOnlyIndividualRightsWithTheOfficialCompatibilityFieldPresent() = runScreen(::mentionForum, {
+        val review = reviewRestrictionDialog(0, release = true)
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { app.moderationWrites.isNotEmpty() }
+        val (method, payload) = app.moderationWrites.single()
+        assertEquals("restrictChatMember", method)
+        val permissions = payload.getJSONObject("permissions")
+        assertFalse(permissions.has("can_send_media_messages"))
+        assertTrue(permissions.keys().asSequence().all { permissions.getBoolean(it) })
+        assertEquals(0L, payload.getLong("until_date"))
     })
 
     @Test fun changeToExistingRestrictionsInvalidatesConfirmedReset() = runScreen(::mentionForum, {

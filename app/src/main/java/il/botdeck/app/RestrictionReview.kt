@@ -6,6 +6,9 @@ private val messagingPermissions = SendKind.entries.map { it.permission }.toSet(
 private val otherPermissions = setOf("can_edit_tag", "can_change_info", "can_invite_users",
     "can_pin_messages", "can_manage_topics")
 private val restrictionPermissions = messagingPermissions + otherPermissions
+private const val LEGACY_MEDIA = "can_send_media_messages"
+private val mediaPermissions = listOf(SendKind.AUDIO, SendKind.DOCUMENT, SendKind.PHOTO,
+    SendKind.VIDEO, SendKind.VIDEO_NOTE, SendKind.VOICE)
 
 internal data class RestrictionReview(
     val botId: Long, val botName: String, val chatId: Long, val chatName: String,
@@ -67,7 +70,9 @@ internal fun reviewRestriction(client: TelegramApi, botId: Long, chatId: Long, u
         throw ApiException("מעמד המשתמש אינו מתאים לפעולה. הפעולה נעצרה")
 
     fun flags(source: JSONObject, allRequired: Boolean): Map<String, Boolean> {
-        if (source.keys().asSequence().any { it.startsWith("can_") && it !in restrictionPermissions }) invalid()
+        if (source.keys().asSequence().any {
+                it.startsWith("can_") && it != LEGACY_MEDIA && it !in restrictionPermissions
+            }) invalid()
         fun flag(key: String): Boolean {
             if (source.has(key)) return source.opt(key) as? Boolean ?: invalid()
             if (allRequired) invalid()
@@ -77,7 +82,12 @@ internal fun reviewRestriction(client: TelegramApi, botId: Long, chatId: Long, u
                 else -> false
             }
         }
-        return restrictionPermissions.associateWith(::flag)
+        val values = restrictionPermissions.associateWith(::flag)
+        // Bot API Client::json_store_permissions also emits this legacy OR for
+        // both ChatFullInfo and ChatMemberRestricted. Never grant or send it.
+        if (source.has(LEGACY_MEDIA) &&
+            source.opt(LEGACY_MEDIA) != mediaPermissions.any { values[it.permission] == true }) invalid()
+        return values
     }
     val defaults = flags(chat.optJSONObject("permissions") ?: invalid(), false)
     val baseline = if (restricted) flags(target, true) else defaults

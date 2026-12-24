@@ -3295,7 +3295,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                         (user.opt("first_name") as? String).isNullOrBlank())
                         throw ApiException("לא ניתן לאמת את זהות המשתמש")
                     return listOf(userName(user), user.optString("username"), user.getBoolean("is_bot"),
-                        value.keys().asSequence().filter { it != "user" }.associateWith { value.opt(it).toString() })
+                        value.keys().asSequence().filter { it != "user" }.associateWith { value.opt(it) })
                 }
                 val shown = identity(member)
                 val user = member.getJSONObject("user")
@@ -3308,16 +3308,18 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     if (selected.isEmpty() || status !in setOf("member", "restricted")) throw ApiException("לא נבחרו הרשאות")
                     val fresh = requireOp(bot, chat, ChatOp.PROMOTE)
                     val activeRights = promotionRights(fresh.kind).map { it.first }.toSet()
-                    if (fresh.kind != access.kind || !selected.all { it in activeRights && fresh.hasRight(it) })
+                    if (fresh.kind != access.kind || !fresh.hasRight("can_manage_chat") ||
+                        !selected.all { it in activeRights && fresh.hasRight(it) })
                         throw ApiException("הרשאות הבוט השתנו")
                     val current = api(bot).callObj("getChatMember", params())
                     if (!current.matchesAdminUser(id) || current.optString("status") == "creator" || current.optString("status") == "administrator")
                         throw ApiException("המשתמש אינו ניתן לעריכה")
                     if (identity(current) != shown || current.optString("status") != status ||
-                        status == "restricted" && !current.optBoolean("is_member"))
+                        status == "restricted" && current.opt("is_member") != true)
                         throw ApiException("מעמד המשתמש השתנה. יש לפתוח את התפריט מחדש.")
-                    val payload = params().put("is_anonymous", selected.isNotEmpty() && current.optBoolean("is_anonymous"))
-                    activeRights.forEach { key -> payload.put(key, key in selected) }
+                    // New appointments never inherit an unselected right from the member response.
+                    val payload = params().put("is_anonymous", false)
+                    activeRights.forEach { key -> payload.put(key, key == "can_manage_chat" || key in selected) }
                     payload.put("can_send_welcome_messages", false)
                     checkContext()
                     if (!api(bot).callBool("promoteChatMember", payload)) throw ApiException("טלגרם לא אישרה את השינוי")
@@ -3326,7 +3328,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 post {
                     if (root !== target || !active()) return@post
                     val items = mutableListOf<Pair<String, () -> Unit>>()
-                    if (status == "member" || status == "restricted" && member.optBoolean("is_member")) {
+                    if (access.hasRight("can_manage_chat") &&
+                        (status == "member" || status == "restricted" && member.opt("is_member") == true)) {
                         val grantable = all.filter { access.hasRight(it.first) }
                         items.add("קדם עם הרשאות נבחרות" to {
                             val checked = BooleanArray(grantable.size)
@@ -3341,7 +3344,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                                         val labels = grantable.filter { it.first in selected }.joinToString(" · ") { it.second }
                                         var confirmed = false
                                         dialog("אישור קידום מנהל", form(tv(identities + "\n\nהרשאות שיינתנו: $labels" +
-                                            "\nניהול בסיסי עשוי להתווסף אוטומטית בהתאם לכללי טלגרם.")), "קדם מנהל", true) {
+                                            "\nכל הרשאת מנהל כוללת גם ניהול בסיסי של הצ׳אט.")), "קדם מנהל", true) {
                                             if (!confirmed && active()) {
                                                 confirmed = true
                                                 bgTask { promoteNew(selected) }
@@ -3359,7 +3362,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                             if (active()) editAdministrator(bot, chat, id, access.kind, demote = true)
                         })
                         if (access.kind == ChatKind.SUPERGROUP) items.add("כותרת מנהל מותאמת" to {
-                            val title = input("כותרת")
+                            val title = input("כותרת ללא אימוג׳י, עד 16 תווים")
                             title.setText(member.optString("custom_title"))
                             var confirmed = false
                             dialog("כותרת מנהל", form(tv(identities), tv("כותרת קיימת: " +
