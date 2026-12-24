@@ -116,6 +116,34 @@ class Store internal constructor(
 
     @Synchronized fun messages(botId: Long, chatId: Long): MutableList<JSONObject> =
         retained(readList("msgs_${botId}_$chatId"), historyDays(botId)).toMutableList()
+    // Owned only by the current chat list. Weak identity checks avoid both hashing
+    // the whole JSON string and retaining old histories after an edit or deletion.
+    internal class ChatPreview(
+        private val key: String, raw: String, private val days: Int,
+        private val readAt: Long, message: JSONObject
+    ) {
+        private val source = java.lang.ref.WeakReference(raw)
+        val date = message.optLong("date")
+        val thread = message.optLong("thread")
+        val outgoing = message.optBoolean("outgoing")
+        val text = message.optString("text").take(256).replace('\n', ' ')
+        private val timestamp = date.takeIf { it > 0 } ?: message.optLong("saved_at")
+
+        fun validFor(currentKey: String, raw: String, policy: Int, now: Long) =
+            key == currentKey && source.get() === raw && days == policy &&
+                (days == 0 || (now >= readAt && timestamp > now - days * 86400L))
+    }
+
+    @Synchronized internal fun chatPreview(botId: Long, chatId: Long, previous: ChatPreview?): ChatPreview? {
+        val key = "msgs_${botId}_$chatId"
+        val raw = prefs.getString(key, null) ?: return null
+        val days = historyDays(botId)
+        val now = if (days == 0) 0L else clock().wall / 1000
+        if (previous != null && previous.validFor(key, raw, days, now)) return previous
+        val last = retained(decodeList(raw), days).lastOrNull() ?: return null
+        return ChatPreview(key, raw, days, now, last)
+    }
+
     @Synchronized fun saveMessages(botId: Long, chatId: Long, list: List<JSONObject>) =
         writeList("msgs_${botId}_$chatId", retained(list, historyDays(botId)))
 
@@ -230,8 +258,9 @@ class Store internal constructor(
         check(editor.commit()) { "לא ניתן להסיר את הבוט" }
     }
 
-    private fun readList(key: String): MutableList<JSONObject> {
-        val raw = prefs.getString(key, "[]") ?: "[]"
+    private fun readList(key: String) = decodeList(prefs.getString(key, "[]") ?: "[]")
+
+    private fun decodeList(raw: String): MutableList<JSONObject> {
         val arr = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
         return MutableList(arr.length()) { arr.optJSONObject(it) ?: JSONObject() }
     }

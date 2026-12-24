@@ -215,6 +215,37 @@ class PollingTest {
         assertEquals(0, restored.historyDays(7))
     }
 
+    @Test fun listRefreshReusesOnlyUnchangedPreviewsAndHonorsExpiryAndRollback() {
+        val store = openStore()
+        val bot = store.saveBot(me, "7:fixture")
+        val rows = (1..500).map { id -> JSONObject().put("id", id).put("text", "הודעה $id")
+            .put("date", now.wall / 1000).put("thread", 10) }
+        val ids = 20L..31L
+        ids.forEach { store.saveMessages(7, it, rows) }
+        val before = ids.associateWith { store.chatPreview(7, it, null)!! }
+        store.deleteMessage(bot, 22, 500)
+        val after = ids.associateWith { store.chatPreview(7, it, before[it])!! }
+        assertEquals(11, ids.count { before[it] === after[it] })
+        val current = after.getValue(22)
+        assertEquals("הודעה 499", current.text)
+        assertEquals(10L, current.thread)
+        assertNull(store.chatPreview(77, 22, current))
+        assertNotSame(current, store.chatPreview(7, 23, current))
+        diskFull = true
+        assertThrows(IllegalStateException::class.java) {
+            store.recordUpdate(bot, 105) { store.saveMessages(7, 22, emptyList()) }
+        }
+        assertEquals("הודעה 499", store.chatPreview(7, 22, current)?.text)
+        store.setHistoryDays(bot, 7)
+        val timed = store.chatPreview(7, 22, current)!!
+        assertNotSame(current, timed)
+        assertSame(timed, store.chatPreview(7, 22, timed))
+        now = PollTime(now.wall + 7 * day, now.elapsed + 7 * day)
+        assertNull(store.chatPreview(7, 22, timed))
+        store.saveMessages(7, 21, emptyList())
+        assertNull(store.chatPreview(7, 21, before[21]))
+    }
+
     @Test fun searchIsScopedToVisibleChatsAndCurrentBot() {
         val store = openStore()
         val bot = store.saveBot(me, "7:fixture")

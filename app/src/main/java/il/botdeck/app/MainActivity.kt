@@ -56,6 +56,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     )
     private var deviceState: DeviceSearchState? = null
     private var devicePanel: DeviceSearchPanel? = null
+    private var listPreviews = mutableMapOf<Long, Store.ChatPreview>()
     private var listPosition: ReadingPosition? = null
     private fun captureList() {
         if (currentBot != null && currentChat == null) {
@@ -427,6 +428,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         chatSearch?.dispose()
         chatSearch = null
         connectionLabels.clear()
+        listPreviews = mutableMapOf()
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(if (isChat) CHAT_BG else BG)
             layoutDirection = View.LAYOUT_DIRECTION_RTL; textDirection = View.TEXT_DIRECTION_FIRST_STRONG_RTL
@@ -754,6 +756,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun showChats(bot: JSONObject) {
         deviceState = null
         if (!store.isCurrent(bot)) { showBots(); return }
+        val previous = listPreviews.takeIf {
+            currentBot?.optString("credential_revision") == bot.optString("credential_revision") &&
+                currentBot?.optLong("id") == bot.optLong("id")
+        }
         // During recreation currentBot is not attached yet. onCreate already checked the revision.
         if (currentBot != null && currentBot?.optString("credential_revision") != bot.optString("credential_revision")) {
             listPosition = null
@@ -789,13 +795,15 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (chats.isEmpty()) content.addView(emptyState(R.drawable.tg_settings_chat, "אין צ׳אטים עדיין",
             "שלחו הודעה לבוט @${bot.optString("username")} או הוסיפו אותו לקבוצה. בקבוצות הבוט מקבל עדכונים בהתאם להרשאות ולהגדרות הפרטיות שלו."))
         chats.forEach { chat ->
-            val msgs = store.messages(bot.optLong("id"), chat.optLong("id"))
-            val last = msgs.lastOrNull()
-            val topic = last?.optLong("thread") ?: 0L
-            val sent = last?.optBoolean("outgoing") == true
-            val preview = (if (sent) "אתם: " else "") + (if (topic > 0) "‎#$topic · " else "") + (last?.optString("text")?.replace('\n', ' ')?.ifBlank { null } ?: chatKindLabel(chat))
-            content.addView(listRow(chatTitle(chat), preview, chat.optLong("id"),
-                last?.let { msgClock(it.optLong("date")) }, action = { showChat(bot, chat, threadId = topic) }, more = { chatActions(bot, chat) }))
+            val id = chat.optLong("id")
+            val last = store.chatPreview(bot.getLong("id"), id, previous?.get(id))
+            if (last != null) listPreviews[id] = last
+            val topic = last?.thread ?: 0L
+            val preview = (if (last?.outgoing == true) "אתם: " else "") +
+                (if (topic > 0) "‎#$topic · " else "") +
+                (last?.text?.ifBlank { null } ?: chatKindLabel(chat))
+            content.addView(listRow(chatTitle(chat), preview, id,
+                last?.let { msgClock(it.date) }, action = { showChat(bot, chat, threadId = topic) }, more = { chatActions(bot, chat) }))
         }
         listPosition?.let { position ->
             content.post {
@@ -816,6 +824,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         captureList()
         root = null
         connectionLabels.clear()
+        listPreviews = mutableMapOf()
         currentBot = bot
         currentChat = null
         activeComposer = null

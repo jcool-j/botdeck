@@ -291,6 +291,22 @@ class FeaturesTest {
         assertEquals(0, app.downloads.get())
     })
 
+    @Test fun listRefreshOpensTheNewLastTopicAfterRemovingThePreviousPreview() = runScreen({ bot ->
+        for (topic in listOf(10, 20)) app.updates.saveMessage(bot, JSONObject("""
+            {"message_id":$topic,"message_thread_id":$topic,"is_topic_message":true,"text":"תוכן $topic",
+             "chat":{"id":-100,"type":"supergroup","title":"פורום","is_forum":true}}"""))
+    }, {
+        click("Fixture")
+        assertTrue(label("‎#20 · תוכן 20").isShown)
+        app.store.deleteMessage(app.store.bots().single(), -100, 20)
+        activity.onChanged(7, -100, false)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        assertTrue(label("‎#10 · תוכן 10").isShown)
+        click("פורום")
+        assertTrue(label("בחירת נושא · נושא ‎#10").isShown)
+        assertTrue(label("תוכן 10").isShown)
+    })
+
     @Test @Config(qualifiers = "en-rUS-w360dp-h580dp")
     fun listKeepsVisibleChatOnReorderBackAndRecreation() = runScreen({ bot ->
         // rememberChat sorts by wall-clock seconds. Crossing a second can put
