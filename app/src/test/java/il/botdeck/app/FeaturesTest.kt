@@ -1471,6 +1471,18 @@ class FeaturesTest {
         assertNull(shadowOf(activity).peekNextStartedActivity())
     })
 
+    @Test fun anotherManualRequestSupersedesPartialDocumentWithoutExternalIntent() = runScreen(::incomingFiles, {
+        openConversation()
+        partialDocument()
+        app.failDownload = true
+        click("פתיחת תמונה")
+        await { mediaLabel("ההורדה נקטעה") != null }
+        awaitMediaCleanup()
+        assertEquals(2, app.downloads.get())
+        assertEquals("ניסיון חוזר", dialog().getButton(AlertDialog.BUTTON_POSITIVE).text.toString())
+        assertNull(shadowOf(activity).peekNextStartedActivity())
+    })
+
     @Test fun protectionEnabledDuringTransferPreventsOpeningAndErasesCopy() = runScreen(::incomingFiles, {
         openConversation()
         partialDocument()
@@ -1512,7 +1524,16 @@ class FeaturesTest {
         }
     })
 
+    // Robolectric allocates a new cache root for each app. Attach the declared provider
+    // just as Android does so FileProvider does not reuse another test's path strategy.
+    private fun attachIncomingProvider() {
+        val info = requireNotNull(app.packageManager.resolveContentProvider(
+            "${app.packageName}.incoming", android.content.pm.PackageManager.GET_META_DATA))
+        IncomingProvider().attachInfo(app, info)
+    }
+
     @Test fun interruptedDocumentRequiresManualRetryAndKeepsUriPrivate() = runScreen(::incomingFiles, {
+        attachIncomingProvider()
         openConversation()
         app.failDownload = true
         click("פתיחת מסמך")
@@ -1564,6 +1585,7 @@ class FeaturesTest {
             "document":{"file_id":"fixture","file_name":"x.pdf","mime_type":"application/pdf"},
             "chat":{"id":22,"type":"private","first_name":"Chat"}}"""))
     }, {
+        attachIncomingProvider()
         searchFor("שלום")
         openResult("Chat")
         assertTrue(label("שָׁלוֹם").isShown)
@@ -1572,7 +1594,11 @@ class FeaturesTest {
         click("פתיחת מסמך")
         assertEquals(0, app.downloads.get())
         choose("הורדה ופתיחה")
-        await { shadowOf(activity).peekNextStartedActivity() != null }
+        await {
+            if (mediaLabel("לא ניתן לפתוח את הקובץ") != null || ShadowToast.getTextOfLatestToast()?.contains("לא נמצא יישום") == true)
+                fail("External open failed after ${app.accesses.get()} permission checks and ${app.downloads.get()} downloads")
+            shadowOf(activity).peekNextStartedActivity() != null
+        }
         val chooser = shadowOf(activity).nextStartedActivity
         assertEquals(Intent.ACTION_CHOOSER, chooser.action)
         @Suppress("DEPRECATION")

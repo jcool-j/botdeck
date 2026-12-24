@@ -997,6 +997,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private fun openDeviceSearch(bot: JSONObject) {
+        closeMedia()
         if (!store.isCurrent(bot)) { showBots(); return }
         val previous = deviceState?.takeIf { it.belongsTo(bot) }
         captureList()
