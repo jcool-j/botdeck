@@ -81,6 +81,16 @@ BotDeck is independent. No Telegram logo, launcher, account or protocol code is 
   for one bot, chat and topic. No Telegram account search controller, server
   history query or search analytics is included.
 
+## On-device search across chats (2026-12-24)
+
+[DialogsActivity.java](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java#L3291-L3336)
+informs search collapse, live text changes and the dedicated results view. See also
+lines 1826 (selected dialog), 2030–2048 (visible row offset) and 3143 (search field).
+MainActivity reuses TelegramBack, tg_ic_ab_close, tg_outline_header_search
+and the existing avatar styling. The Android ListView adapter and LocalSearch.kt
+use BotDeck's local keys and retained messages. BotDeck does not import SearchViewPager,
+account services, remote search, recent searches or Telegram's contact database.
+
 ## Offline previews
 
 These are Robolectric API 34 native renders of the activity content at 390 × 790 mdpi,

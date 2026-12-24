@@ -802,6 +802,21 @@ class FeaturesTest {
         } finally { app.store.removeBot(8) }
     })
 
+    @Test fun rotatingAnOpenResultAfterCredentialReplacementDropsOldSearch() =
+        runScreen(::conversation, { controller ->
+            searchFor("הודעה 1 לדוגמה")
+            openResult("שיחה")
+            app.store.saveBot(JSONObject("""{"id":7,"first_name":"הוחלף"}"""), "7:replacement")
+            controller.recreate()
+            activity = controller.get()
+            assertTrue(label("הוחלף").isShown)
+            assertFalse(views().any { it is ReplyCell || it is EditText })
+            click("הוחלף")
+            click("חיפוש במכשיר")
+            assertTrue(findField().text.isEmpty())
+            assertEquals(0, app.accesses.get())
+        })
+
     @Test fun globalSearchRechecksDeletedAndHiddenResultsBeforeOpening() = runScreen(::conversation, {
         searchFor("הודעה 1 לדוגמה")
         val bot = app.store.bots().single()

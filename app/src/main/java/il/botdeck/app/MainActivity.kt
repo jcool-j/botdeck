@@ -221,7 +221,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val bots = store.bots()
         bots.forEach { updates.startPolling(it) }
         val restoreBot = savedInstanceState?.getLong("active_bot")?.let { id ->
-            bots.find { it.optLong("id") == id && !it.optBoolean("credentials_unavailable") }
+            val revision = savedInstanceState.getBundle("active_local_search")?.getString("revision")
+            bots.find { it.optLong("id") == id && !it.optBoolean("credentials_unavailable") &&
+                (revision == null || it.optString("credential_revision") == revision) }
         }
         val restoreChat = savedInstanceState?.getLong("active_chat")?.let { id ->
             restoreBot?.let { store.chats(it.optLong("id")).find { chat -> chat.optLong("id") == id } }
@@ -280,6 +282,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         outState.putLong("active_thread", draft.threadId)
         localSearchView?.let { search ->
             outState.putBundle("active_local_search", Bundle().apply {
+                putString("revision", currentBot?.optString("credential_revision"))
                 search.messageId?.let { putLong("message", it) }
             })
         }
@@ -750,6 +753,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     // ---------- chats screen ----------
     private fun showChats(bot: JSONObject) {
         deviceState = null
+        if (!store.isCurrent(bot)) { showBots(); return }
         // During recreation currentBot is not attached yet. onCreate already checked the revision.
         if (currentBot != null && currentBot?.optString("credential_revision") != bot.optString("credential_revision")) {
             listPosition = null
@@ -996,7 +1000,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 orientation = VERTICAL
                 setPaddingRelative(dp(10), 0, 0, 0)
                 name.maxLines = 1
-                name.ellipsize = TextUtils.TruncateAt.END
+                name.ellipsize = TextUtils.TruncateAt.MIDDLE
                 preview.maxLines = 2
                 preview.ellipsize = TextUtils.TruncateAt.END
                 addView(name)
