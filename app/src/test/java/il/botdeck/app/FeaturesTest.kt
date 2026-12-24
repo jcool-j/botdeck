@@ -291,6 +291,57 @@ class FeaturesTest {
         assertEquals(0, app.downloads.get())
     })
 
+    @Test @Config(qualifiers = "en-rUS-w360dp-h580dp")
+    fun largeListAndConversationWorkload() = runScreen({ bot ->
+        val chats = (1000L..1159L).map { id ->
+            JSONObject().put("id", id).put("type", "private").put("first_name", "שיחה $id")
+        }
+        app.store.saveChats(bot.getLong("id"), chats)
+        chats.forEach { chat ->
+            val chatId = chat.getLong("id")
+            val count = if (chatId == 1000L) 500 else 40
+            app.store.saveMessages(7, chatId, (1..count).map { id ->
+                JSONObject().put("id", id).put("text", "פריט $chatId/$id!")
+                    .put("date", 1733400000L + id + if (id > 250) 86400L else 0L)
+                    .put("from_id", 5L).put("from", "דנה").apply {
+                        if (id == 500) put("reply_to", 1)
+                    }
+            })
+        }
+    }, {
+        fun layout() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+        fun rows() = views().filter { it.tag is Long }.toList()
+        layout()
+        assertEquals(1, rows().size)
+        click("Fixture")
+        layout()
+        val first = rows()
+        assertEquals(160, first.size)
+        val scroll = views().filterIsInstance<ScrollView>().single()
+        scroll.scrollTo(0, first[92].top)
+        layout()
+        assertEquals(160, rows().size)
+        activity.onChanged(7, 1092, false)
+        layout()
+        assertEquals(0, rows().count { it in first })
+        views().filterIsInstance<ScrollView>().single().scrollTo(0, 0)
+        layout()
+        click("שיחה 1000")
+        layout()
+        val chat = views().filterIsInstance<ScrollView>().single()
+        val bubbles = rows()
+        assertEquals(500, bubbles.size)
+        assertEquals(502, (chat.getChildAt(0) as ViewGroup).childCount)
+        chat.scrollTo(0, bubbles[247].top + 8)
+        layout()
+        assertEquals(500, rows().count { it in bubbles })
+        activity.onChanged(7, 1000, false)
+        layout()
+        assertEquals(0, rows().count { it in bubbles })
+        assertEquals(-8, rows()[247].top - chat.scrollY)
+        assertEquals(0, app.sends.get())
+    })
+
     @Test fun listRefreshOpensTheNewLastTopicAfterRemovingThePreviousPreview() = runScreen({ bot ->
         for (topic in listOf(10, 20)) app.updates.saveMessage(bot, JSONObject("""
             {"message_id":$topic,"message_thread_id":$topic,"is_topic_message":true,"text":"תוכן $topic",
