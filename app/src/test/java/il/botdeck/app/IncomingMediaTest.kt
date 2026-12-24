@@ -90,6 +90,40 @@ class IncomingMediaTest {
         assertTrue(paths.isEmpty())
     }
 
+    @Test fun photoDismissUsesDensityDirectionAndTravelAfterTakeover() {
+        for (sign in listOf(-1f, 1f)) {
+            val drag = PhotoDismiss(2f)
+            drag.start(100f, 400f)
+            assertEquals(0f, drag.move(100f, 400f + sign * 59), 0f)
+            assertEquals(0f, drag.move(100f, 400f + sign * 60), 0f)
+            assertEquals(sign * 100, drag.move(100f, 400f + sign * 160), 0f)
+            assertFalse(drag.release(100f, 400f + sign * 160, 600))
+            drag.start(100f, 400f)
+            drag.move(100f, 400f + sign * 60)
+            assertTrue(drag.release(100f, 400f + sign * 161, 600))
+            assertFalse(drag.release(100f, 400f + sign * 161, 600))
+        }
+    }
+
+    @Test fun horizontalCancelledReversedAndDiagonalDragsStayOpen() {
+        val drag = PhotoDismiss(1f)
+        drag.start(0f, 0f)
+        drag.move(50f, 5f)
+        drag.move(0f, 60f)
+        assertFalse(drag.release(0f, 200f, 300))
+        drag.start(0f, 0f)
+        drag.move(15f, 30f)
+        assertFalse(drag.release(0f, 200f, 300))
+        drag.start(0f, 0f)
+        drag.move(0f, 32f)
+        assertFalse(drag.release(0f, -80f, 300))
+        drag.start(0f, 0f)
+        drag.move(0f, 32f)
+        drag.cancel()
+        drag.move(0f, 40f)
+        assertFalse(drag.release(0f, 200f, 300))
+    }
+
     @Test fun zoomKeepsFocusClampsPanningAndFitsAgain() {
         val zoom = PhotoZoom()
         zoom.zoom(3f, 25f, 30f)

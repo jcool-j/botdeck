@@ -134,6 +134,16 @@ zoom controls. Existing tg_msg_download and tg_ic_ab_close artwork is reused.
 No Telegram account gallery, file loader, sharing service or prefetch was
 imported. MediaSession and the cancellable Bot API download are local code.
 
+## Vertical photo dismissal (2026-12-24)
+
+PhotoDismiss adapts the drag threshold, direction test and offset from
+[PhotoViewer.onTouchEvent](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java#L19270-L19306)
+and the [release threshold](https://github.com/TelegramMessenger/Telegram-Android/blob/4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7/TMessagesProj/src/main/java/org/telegram/ui/PhotoViewer.java#L19411-L19422).
+Copyright Nikolai Kudashov, 2013–2018, GPL v2 or later, adapted here under GPL v3.
+BotDeck keeps the secure background and toolbar fixed, resets on cancellation
+or direction reversal, blocks dismissal after a second pointer, and provides
+Hebrew accessibility actions when touch exploration reserves the gesture.
+
 ## Offline previews
 
 These are Robolectric API 34 native renders of the activity content at 390 × 790 mdpi,

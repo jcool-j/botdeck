@@ -1666,18 +1666,29 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         lateinit var photo: ZoomPhoto
-        val smaller = btn("−", false) { photo.zoomTo(session.zoom.scale - 0.5f) }
-        val larger = btn("+", false) { photo.zoomTo(session.zoom.scale + 0.5f) }
+        fun zoomButton(symbol: String, step: Float) = btn(symbol, false) {
+            photo.zoomTo(session.zoom.scale + step)
+        }.apply {
+            // Fixed 48dp controls need room for the glyph even at 200% font scale.
+            setPadding(0, 0, 0, 0)
+            gravity = Gravity.CENTER
+            isSingleLine = true
+            includeFontPadding = false
+        }
+        val smaller = zoomButton("−", -0.5f)
+        val larger = zoomButton("+", 0.5f)
         smaller.contentDescription = "הקטנת התמונה"
         larger.contentDescription = "הגדלת התמונה"
         fun update(scale: Float) {
-            percent.text = "${Math.round(scale * 100)}%"
+            val value = Math.round(scale * 100)
+            percent.text = "$value%"
+            percent.contentDescription = "גודל התמונה $value אחוזים"
             smaller.isEnabled = scale > 1f
             larger.isEnabled = scale < 3f
             smaller.alpha = if (smaller.isEnabled) 1f else .5f
             larger.alpha = if (larger.isEnabled) 1f else .5f
         }
-        photo = ZoomPhoto(this, bitmap, session.zoom, ::update)
+        photo = ZoomPhoto(this, bitmap, session.zoom, ::update) { viewer.cancel() }
         update(session.zoom.scale)
         viewer.setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1690,7 +1701,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 addView(smaller, LinearLayout.LayoutParams(dp(48), dp(48)))
                 addView(larger, LinearLayout.LayoutParams(dp(48), dp(48)))
             })
-            addView(photo, LinearLayout.LayoutParams(-1, 0, 1f))
+            // Clip the translated photo below the fixed, accessible controls.
+            addView(FrameLayout(this@MainActivity).apply { addView(photo, FrameLayout.LayoutParams(-1, -1)) },
+                LinearLayout.LayoutParams(-1, 0, 1f))
         })
         viewer.setOnCancelListener { if (mediaSession === session) closeMedia() }
         mediaDialog = viewer

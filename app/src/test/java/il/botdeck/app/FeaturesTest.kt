@@ -1551,6 +1551,152 @@ class FeaturesTest {
         app.mediaCache.clean(7)
     })
 
+    private fun securePhoto(bot: JSONObject) {
+        conversation(bot)
+        app.updates.saveMessage(bot, JSONObject("""{"message_id":17,"has_protected_content":true,
+            "date":1733400000,"photo":[{"file_id":"synthetic","width":20,"height":20}],
+            "chat":{"id":22,"type":"private","first_name":"שיחה"}}"""))
+        app.downloadBytes = java.io.ByteArrayOutputStream().also {
+            android.graphics.Bitmap.createBitmap(20, 20, android.graphics.Bitmap.Config.ARGB_8888)
+                .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+        }.toByteArray()
+    }
+
+    private fun openSecurePhoto(): android.app.Dialog {
+        click("פתיחת תמונה")
+        fun latest() = org.robolectric.shadows.ShadowDialog.getLatestDialog()
+        await { latest().window!!.decorView.tree().any { it is ZoomPhoto } }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(250))
+        val viewer = latest()
+        assertTrue(viewer.window!!.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE != 0)
+        return viewer
+    }
+
+    private fun ZoomPhoto.stroke(direction: Int, cancel: Boolean = false, twoFingers: Boolean = false) {
+        val start = android.os.SystemClock.uptimeMillis()
+        val x = width * .5f
+        val y = height * .5f
+        val step = direction * resources.displayMetrics.density * 35
+        fun touch(t: Long, action: Int, dy: Float, count: Int = 1) {
+            val points = Array(count) { i -> MotionEvent.PointerCoords().apply {
+                this.x = x + i * 60
+                this.y = y + dy
+                pressure = 1f
+            } }
+            val ids = Array(count) { i -> MotionEvent.PointerProperties().apply { id = i; toolType = MotionEvent.TOOL_TYPE_FINGER } }
+            val event = MotionEvent.obtain(start, start + t, action, count, ids, points, 0, 0, 1f, 1f, 0, 0,
+                android.view.InputDevice.SOURCE_TOUCHSCREEN, 0)
+            dispatchTouchEvent(event)
+            event.recycle()
+        }
+        touch(0, MotionEvent.ACTION_DOWN, 0f)
+        touch(30, MotionEvent.ACTION_MOVE, step)
+        touch(60, MotionEvent.ACTION_MOVE, step * 2)
+        if (twoFingers) {
+            touch(65, MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), step * 2, 2)
+            touch(70, MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), step * 2, 2)
+        }
+        touch(90, MotionEvent.ACTION_MOVE, direction * height * .42f)
+        touch(110, if (cancel) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP, direction * height * .42f)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(450))
+    }
+
+    @Test @Config(qualifiers = "en-rUS-w320dp-h520dp-night")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun securePhotoDragLeavesZoomAndPinchAloneAndReturnsToSameMessage() = runScreen(::securePhoto, {
+        openConversation()
+        typeQuery("טיוטה")
+        val scroll = views().filterIsInstance<ScrollView>().single()
+        val source = views().filterIsInstance<ReplyCell>().single { it.tag == 17L }
+        scroll.scrollTo(0, source.top - 12)
+        val position = scroll.scrollY
+        assertTrue(position > 0)
+        val viewer = openSecurePhoto()
+        fun nodes() = viewer.window!!.decorView.tree()
+        val photo = nodes().filterIsInstance<ZoomPhoto>().single()
+        assertTrue(photo.height > 0)
+        photo.stroke(1, cancel = true)
+        assertTrue(viewer.isShowing)
+        photo.stroke(-1, twoFingers = true)
+        assertTrue(viewer.isShowing)
+        nodes().first { it.contentDescription == "הגדלת התמונה" }.performClick()
+        photo.stroke(1)
+        assertTrue(viewer.isShowing)
+        nodes().first { it.contentDescription == "הקטנת התמונה" }.performClick()
+        val manager = shadowOf(activity.getSystemService(android.view.accessibility.AccessibilityManager::class.java)!!)
+        manager.setTouchExplorationEnabled(true)
+        try {
+            photo.stroke(1)
+            assertTrue(viewer.isShowing)
+        } finally { manager.setTouchExplorationEnabled(false) }
+        photo.stroke(-1)
+        assertFalse(viewer.isShowing)
+        assertEquals(position, scroll.scrollY)
+        assertTrue(source.isShown)
+        assertEquals("טיוטה", findField().text.toString())
+        assertEquals(1, app.downloads.get())
+        assertNull(shadowOf(activity).peekNextStartedActivity())
+    })
+
+    @Test @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Suppress("DEPRECATION")
+    fun doubleTapZoomAndSystemBackKeepTheConversationOpen() = runScreen(::securePhoto, {
+        openConversation()
+        val viewer = openSecurePhoto()
+        val photo = viewer.window!!.decorView.tree().filterIsInstance<ZoomPhoto>().single()
+        val start = android.os.SystemClock.uptimeMillis()
+        repeat(2) { i ->
+            val down = start + i * 110L
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(down, down + action * 20L, action, photo.width / 2f, photo.height / 2f, 0)
+                photo.dispatchTouchEvent(event)
+                event.recycle()
+            }
+        }
+        assertTrue(viewer.window!!.decorView.tree().any { it.contentDescription == "גודל התמונה 300 אחוזים" })
+        assertTrue(viewer.isShowing)
+        viewer.onBackPressed()
+        await { !viewer.isShowing }
+        assertTrue(label("פתיחת תמונה").isShown)
+        assertEquals(1, app.downloads.get())
+    })
+
+    @Test @Config(qualifiers = "en-rUS-w320dp-h480dp-mdpi")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun photoControlsFitLargeTypeAndExposeHebrewZoomAndDismissActions() {
+        val oldSize = RuntimeEnvironment.getFontScale()
+        try {
+            RuntimeEnvironment.setFontScale(2f)
+            runScreen(::securePhoto, {
+                openConversation()
+                val viewer = openSecurePhoto()
+                fun nodes() = viewer.window!!.decorView.tree()
+                val photo = nodes().filterIsInstance<ZoomPhoto>().single()
+                assertEquals(2f, photo.resources.configuration.fontScale, .01f)
+                assertEquals(View.LAYOUT_DIRECTION_RTL, photo.layoutDirection)
+                for (label in listOf("הקטנת התמונה", "הגדלת התמונה", "סגירת התמונה")) {
+                    val button = nodes().first { it.contentDescription == label }
+                    assertTrue(button.width >= 48 && button.height >= 48)
+                    if (button is TextView) {
+                        val metrics = button.paint.fontMetricsInt
+                        // The original button used 8dp top/bottom padding with font padding enabled.
+                        assertTrue(metrics.bottom - metrics.top + 16 > button.height)
+                        assertTrue(button.lineHeight + button.paddingTop + button.paddingBottom <= button.height)
+                        assertTrue(button.paint.measureText(button.text.toString()) <= button.width - button.paddingLeft - button.paddingRight)
+                    }
+                }
+                val actions = photo.createAccessibilityNodeInfo().actionList
+                assertTrue(actions.any { it.label == "סגירת התמונה" })
+                assertTrue(actions.any { it.label == "הגדלת התמונה" })
+                assertTrue(photo.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK, null))
+                assertTrue(nodes().any { it.contentDescription == "גודל התמונה 300 אחוזים" })
+                assertTrue(photo.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_DISMISS, null))
+                await { !viewer.isShowing }
+                assertTrue(label("פתיחת תמונה").isShown)
+            })
+        } finally { RuntimeEnvironment.setFontScale(oldSize) }
+    }
+
     @Test @Config(qualifiers = "en-rUS-w320dp-h520dp-night")
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
     fun manualPhotoZoomRotationAndClosePreserveChat() = runScreen(::incomingFiles, { controller ->
