@@ -2,6 +2,7 @@ package il.botdeck.app
 
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.Base64
 
 internal class FieldPosition(var focus: Boolean = false) {
     var start = -1
@@ -27,27 +28,32 @@ internal class SubmittedMessage(payload: String, private val editId: Long?, para
 
     private fun fingerprint(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray())
 
+    // Scope and operation are hashed too. Only the enclosing encrypted set is persisted.
+    fun contentKey(scope: SendScope): String {
+        val address = "${scope.credential}:${scope.chat}:${scope.topic}:${extra?.method}:$editId:"
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(address.toByteArray())
+        return Base64.getEncoder().encodeToString(digest.digest(content))
+    }
+
+    fun exactKey(scope: SendScope) = contentKey(scope) + ":" + Base64.getEncoder().encodeToString(request)
+
     fun sameContent(other: SubmittedMessage) = extra == other.extra && editId == other.editId && content.contentEquals(other.content)
     fun sameRequest(other: SubmittedMessage) = sameContent(other) && request.contentEquals(other.request)
 }
 
-// Process memory only, owned by the main thread independently of any screen or draft.
-internal class MessageRetries {
-    private val unresolved = mutableMapOf<SendScope, MutableList<SubmittedMessage>>()
-
-    fun needsConfirmation(scope: SendScope, submitted: SubmittedMessage) =
-        unresolved[scope]?.any { it.sameContent(submitted) } == true
+// One snapshot per credential revision. A different reply or formatting option
+// still requires confirmation, but its success cannot clear another request.
+internal class MessageRetries(private val unresolved: MutableSet<String> = mutableSetOf()) {
+    fun needsConfirmation(scope: SendScope, submitted: SubmittedMessage): Boolean {
+        val prefix = submitted.contentKey(scope) + ":"
+        return unresolved.any { it.startsWith(prefix) }
+    }
 
     fun record(scope: SendScope, submitted: SubmittedMessage, result: MessageResult) {
-        if (result.uncertain) {
-            val entries = unresolved.getOrPut(scope) { mutableListOf() }
-            if (entries.none { it.sameRequest(submitted) }) entries.add(submitted)
-        } else if (result.accepted) {
-            val entries = unresolved[scope] ?: return
-            entries.removeAll { it.sameRequest(submitted) }
-            if (entries.isEmpty()) unresolved.remove(scope)
-        }
-        // Rejection or a failed preflight says nothing about an earlier attempt.
+        val key = submitted.exactKey(scope)
+        if (result.uncertain) unresolved.add(key)
+        else if (result.accepted) unresolved.remove(key)
     }
 }
 

@@ -42,18 +42,25 @@ internal open class BotDeckApp : Application() {
     }
 
     // Only accessed on the main thread, including after a rotation or reopening a topic.
-    val messageRetries = MessageRetries()
     private val pending = mutableMapOf<SendScope, SendAttempt>()
     fun pendingSend(owner: Composer) = pending[owner.scope]
 
     fun beginSend(attempt: SendAttempt): Boolean =
         pending.putIfAbsent(attempt.owner.scope, attempt) == null
 
+    fun requestRetry(attempt: MessageAttempt, prompt: () -> Unit) {
+        ui.post {
+            val scope = attempt.owner.scope
+            if (!pending.remove(scope, attempt)) return@post
+            listener?.onUploadProgress(scope)
+            prompt()
+        }
+    }
+
     fun finishSend(attempt: MessageAttempt, result: MessageResult) {
         ui.post {
             val owner = attempt.owner
             if (!pending.remove(owner.scope, attempt)) return@post
-            messageRetries.record(owner.scope, attempt.submitted, result)
             attempt.finish(result)
             if (attempt.submitted.extra != null) owner.deliveryNotice?.let {
                 extraNotices[owner.scope] = it

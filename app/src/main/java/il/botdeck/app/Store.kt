@@ -46,9 +46,19 @@ class Store internal constructor(
     ctx: Context,
     private val tokenCipher: BotTokenCipher = GcmBotTokenCipher(),
     private val clock: () -> PollTime = { PollTime(System.currentTimeMillis(), SystemClock.elapsedRealtime()) },
+    retryCipherFactory: (String) -> BotTokenCipher = ::retryCipher,
     private val persistUpdate: (SharedPreferences.Editor) -> Boolean = { it.commit() }
 ) {
     private val prefs = ctx.getSharedPreferences("botdeck", Context.MODE_PRIVATE)
+    internal val retryLedger by lazy { RetryLedger(ctx, retryCipherFactory) }
+
+    // Serialize retirement with claiming a send. A delayed response can only
+    // remove its own fingerprint and can never restore a retired revision.
+    internal fun claimSend(botId: Long, scope: SendScope, message: SubmittedMessage, confirmed: Boolean) =
+        synchronized(this) {
+            check(isCurrentCredential(botId, scope.credential))
+            retryLedger.claim(scope, message, confirmed)
+        }
 
     init {
         // Compact legacy chat records once, without rewriting a malformed list as an empty one.
@@ -106,11 +116,13 @@ class Store internal constructor(
 
     @Synchronized fun saveBot(me: JSONObject, token: String): JSONObject {
         val botId = me.getLong("id")
+        val previous = credentialRevision(botId)
         val fresh = JSONObject().put("id", botId).put("username", me.optString("username"))
             .put("name", me.optString("first_name")).put("credential_revision", UUID.randomUUID().toString())
         val records = readList("bots").filter { it.optLong("id") != botId } + JSONObject(fresh.toString()).put(
             "token_box", tokenCipher.encrypt(botId, token))
         check(prefs.edit().putString("bots", JSONArray(records).toString()).commit()) { "לא ניתן לשמור את הבוט" }
+        previous?.let { runCatching { retryLedger.forget(it) } }
         return fresh.put("token", token)
     }
 
@@ -292,10 +304,12 @@ class Store internal constructor(
     }
 
     @Synchronized fun removeBot(botId: Long) {
+        val previous = credentialRevision(botId)
         val editor = clearCursor(botId).remove("history_$botId").putString("bots", JSONArray(readList("bots").filter { it.optLong("id") != botId }).toString())
         prefs.all.keys.filter { it == "chats_$botId" ||
             it.startsWith("msgs_${botId}_") || it.startsWith("joins_${botId}_") }.forEach { editor.remove(it) }
         check(editor.commit()) { "לא ניתן להסיר את הבוט" }
+        previous?.let { runCatching { retryLedger.forget(it) } }
     }
 
     private fun readList(key: String) = decodeList(prefs.getString(key, "[]") ?: "[]")

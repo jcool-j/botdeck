@@ -2186,7 +2186,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
         }
         val note = "תזמון מקומי חד־פעמי. המכשיר צריך להיות דולק ומחובר לרשת. השעה אינה מובטחת. באיחור של יותר מחמש דקות ההודעה לא תישלח."
-        fun edit(old: ScheduledText?) {
+        fun edit(old: ScheduledText?, warnings: MessageRetries?) {
             if (!current()) return
             val field = activeInput
             val original = field?.text?.toString().orEmpty()
@@ -2218,7 +2218,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     ?: throw ApiException("יש לבחור תאריך ושעה תקינים וחד־משמעיים")
                 if (due <= System.currentTimeMillis()) throw ApiException("יש לבחור שעה בעתיד")
                 if (!ready()) throw ApiException("השיחה או הטיוטה השתנו")
-                val retry = app.messageRetries.needsConfirmation(scope, SubmittedMessage(text, null, JSONObject()))
+                val retry = warnings?.needsConfirmation(scope, SubmittedMessage(text, null, JSONObject())) != false
                 val warning = if (retry) "ייתכן שההודעה כבר נשלחה. תזמון נוסף עלול ליצור כפילות.\n" else ""
                 val summary = form(tv(target), tv("מועד השליחה במכשיר · ‎${clock.display(due)}", 16f, INK, true),
                     tv(text), tv(warning + note, 14f, INK))
@@ -2241,9 +2241,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         bgTask {
             val item = app.schedules.lookup(botId, scope)
+            val warnings = runCatching { store.retryLedger.snapshot(scope.credential) }.getOrNull()
             post {
                 if (!current()) return@post
-                if (item == null) { edit(null); return@post }
+                if (item == null) { edit(null, warnings); return@post }
                 val title = when (item.state) {
                     ScheduleState.WAITING -> "ממתינה לשליחה"
                     ScheduleState.BLOCKED -> "לא נשלחה · לא ניתן לאמת את המועד, החיבור או ההרשאות"
@@ -2265,7 +2266,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 val panel = AlertDialog.Builder(this).setCustomTitle(menuTitle("הודעה מתוזמנת"))
                     .setView(ScrollView(this).apply { addView(info) }).setNegativeButton("סגור", null).create()
                 panel.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-                if (waiting) info.addView(btn("עריכת תזמון", false) { panel.dismiss(); edit(item) })
+                if (waiting) info.addView(btn("עריכת תזמון", false) { panel.dismiss(); edit(item, warnings) })
                 if (recoverable) info.addView(btn("שחזר טקסט לטיוטה", false) {
                     val field = activeInput
                     fun canRestore() = current() && field != null && field === activeInput &&
@@ -2333,10 +2334,13 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         extra?.keys()?.forEach { params.put(it, extra.opt(it)) }
         val submitted = SubmittedMessage(text, edit?.optLong("id"), params)
         if (confirmed != null) {
-            if (!confirmed.sameRequest(submitted)) return
-        } else if (app.messageRetries.needsConfirmation(owner.scope, submitted)) {
+            if (confirmed.sameRequest(submitted)) deliverMessage(bot, chat, textIn, submitted, params, prompt = null)
+            return
+        }
+        val version = owner.position.version
+        deliverMessage(bot, chat, textIn, submitted, params) {
+            if (owner !== draft || edit !== owner.edit || owner.position.version != version) return@deliverMessage
             val question = if (edit == null) "ייתכן שההודעה כבר נשלחה. לשלוח שוב?" else "ייתכן שהעריכה נשמרה. לנסות שוב?"
-            val version = owner.position.version
             var consumed = false
             menu(question, listOf("ניסיון חוזר" to {
                 if (!consumed && owner === draft && edit === owner.edit && owner.position.version == version) {
@@ -2344,13 +2348,12 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     sendText(bot, chat, textIn, extra, confirmed = submitted)
                 }
             }))
-            return
         }
-        deliverMessage(bot, chat, textIn, submitted, params)
     }
 
+    // Only the explicit retry callbacks may omit the prompt.
     private fun deliverMessage(bot: JSONObject, chat: JSONObject, field: ComposerField,
-                               submitted: SubmittedMessage, params: JSONObject) {
+                               submitted: SubmittedMessage, params: JSONObject, prompt: (() -> Unit)?) {
         val owner = field.owner
         val extra = submitted.extra
         val edit = params.has("message_id")
@@ -2359,6 +2362,25 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (!app.beginSend(attempt)) return
         field.renderDelivery?.invoke()
         thread {
+            val scope = owner.scope
+            val ledger = store.retryLedger
+            val storageFailure = "לא ניתן לשמור את מצב השליחה במכשיר"
+            if (prompt != null) {
+                val warn = try {
+                    ledger.snapshot(scope.credential).needsConfirmation(scope, submitted)
+                } catch (_: Exception) {
+                    app.finishSend(attempt, MessageResult(false, "הבקשה לא נשלחה. $storageFailure"))
+                    return@thread
+                }
+                if (warn) {
+                    app.requestRetry(attempt) {
+                        if (!isFinishing && !isDestroyed && field === activeInput && owner === draft &&
+                            chatSearch == null && store.isCurrent(bot)) prompt()
+                    }
+                    return@thread
+                }
+            }
+            var created: Boolean? = null
             val result = messageResult(edit, checkAccess = {
                 val access = if (extra == null) requireSend(bot, chat, SendKind.TEXT)
                     else extraAccess(bot, owner, extra, params)
@@ -2368,6 +2390,15 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 val client = api(bot)
                 // A form belongs to the field that opened it, even during slow permission checks.
                 if (extra != null && field !== activeInput) throw ApiException("יעד השליחה השתנה")
+                created = try {
+                    store.claimSend(bot.getLong("id"), scope, submitted, confirmed = prompt == null)
+                } catch (e: ApiException) {
+                    throw e
+                } catch (_: Exception) {
+                    throw ApiException(storageFailure)
+                }
+                if (!store.isCurrent(bot) || (extra != null && field !== activeInput))
+                    throw ApiException("יעד השליחה השתנה")
                 client
             }, submit = { client ->
                 val res = client.callObj(method, params)
@@ -2378,7 +2409,15 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     throw ApiException("תשובה לא תקינה מטלגרם")
                 res
             }, save = { updates.saveMessage(bot, it, outgoing = true, sentThread = owner.threadId) })
-            app.finishSend(attempt, result)
+            val finalResult = try {
+                created?.let { ledger.finish(scope, submitted, it, result) }
+                result
+            } catch (_: Exception) {
+                // Never convert a remote success into a failed send. The old fence is conservative.
+                val notice = result.notice ?: "טלגרם אישרה את הפעולה."
+                result.copy(notice = "$notice לא ניתן לעדכן את אזהרת הכפילות במכשיר.")
+            }
+            app.finishSend(attempt, finalResult)
         }
     }
 
@@ -3504,16 +3543,17 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val params = owner.parameters()
         fields.keys().forEach { params.put(it, fields.get(it)) }
         val submitted = SubmittedMessage(fields.toString(), null, params, type)
-        if (app.messageRetries.needsConfirmation(owner.scope, submitted)) {
+        deliverMessage(bot, chat, field, submitted, params) {
+            if (!current()) return@deliverMessage
             var consumed = false
             menu("ייתכן שההודעה כבר נשלחה. לשלוח שוב?", listOf("ניסיון חוזר" to {
                 if (!consumed) {
                     consumed = true
-                    if (current()) deliverMessage(bot, chat, field, submitted, params)
+                    if (current()) deliverMessage(bot, chat, field, submitted, params, prompt = null)
                     else toast("ההודעה לא נשלחה. היעד או מצב השליחה השתנו")
                 }
             }))
-        } else deliverMessage(bot, chat, field, submitted, params)
+        }
     }
 
     private fun pollDialog(submit: (JSONObject) -> Unit) {

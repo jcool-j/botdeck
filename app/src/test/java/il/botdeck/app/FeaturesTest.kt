@@ -1505,6 +1505,62 @@ class FeaturesTest {
         assertTrue(app.schedules.dismiss(7, scope, id))
     })
 
+    @Test fun freshScreenRequiresConfirmationForPreCrashTextAndExtraBeforeAnyWrite() = runScreen({ bot ->
+        val scope = SendScope(bot.getString("credential_revision"), 22, 0)
+        conversation(bot)
+        // Simulate process death at the write boundary: no callback or in-memory state survives.
+        RetryLedger(app, app::retryCipherForTest).use { old ->
+            val formatted = messageParameters(22, false, 0).put("text", "ראשונה").put("parse_mode", "HTML")
+            old.claim(scope, SubmittedMessage("ראשונה", null, formatted), false)
+            old.claim(scope, SubmittedMessage("שנייה", null, JSONObject().put("text", "שנייה")), false)
+            val dice = JSONObject().put("emoji", "🎲")
+            old.claim(scope, SubmittedMessage(dice.toString(), null, dice, ExtraType.DICE), false)
+        }
+    }, {
+        openConversation()
+        fun warn(text: String) {
+            typeQuery(text)
+            control("שלח").performClick()
+            await { dialog()?.isShowing == true }
+            assertEquals("ניסיון חוזר", dialog().listView.getItemAtPosition(0))
+            assertEquals(View.LAYOUT_DIRECTION_RTL, dialog().window!!.decorView.layoutDirection)
+        }
+        warn("ראשונה")
+        assertEquals(0, app.textWrites.get())
+        app.releaseSend.countDown()
+        app.sendFailure = """{"ok":false,"error_code":403,"description":"denied"}"""
+        choose("ניסיון חוזר")
+        waitForCount("השליחה נדחתה. אין לבוט הרשאה לבצע את הפעולה")
+        warn("ראשונה")
+        dialog().cancel()
+        warn("שנייה")
+        dialog().cancel()
+        assertEquals(1, app.textWrites.get())
+        extraForm(ExtraType.DICE).invoke()
+        await { dialog()?.isShowing == true }
+        assertEquals("ניסיון חוזר", dialog().listView.getItemAtPosition(0))
+        assertEquals(0, app.extraWrites.get())
+        app.sendFailure = null
+        choose("ניסיון חוזר")
+        waitForCount("טלגרם אישרה את השליחה")
+        assertEquals(1, app.extraWrites.get())
+    })
+
+    @Test fun durableClaimFailureStopsTextAndContactWithDraftIntact() = runScreen(::conversation, {
+        openConversation()
+        app.failRetryStorage = true
+        typeQuery("לא לשלוח")
+        control("שלח").performClick()
+        val failure = "ההודעה לא נשלחה. לא ניתן לשמור את מצב השליחה במכשיר"
+        waitForCount(failure)
+        assertEquals(0, app.textWrites.get())
+        control("הסתרת מצב השליחה").performClick()
+        extraForm(ExtraType.CONTACT).invoke()
+        waitForCount(failure)
+        assertEquals(0, app.extraWrites.get())
+        assertEquals("לא לשלוח", findField().text.toString())
+    })
+
     @Test fun ambiguousWriteSurvivesRotationAndRequiresManualConfirmation() = runScreen(::conversation, { controller ->
         openConversation()
         app.sendFailure = "disconnect"
@@ -1512,6 +1568,11 @@ class FeaturesTest {
         control("שלח").apply { performClick(); performClick() }
         await { app.sends.get() == 1 }
         assertFalse(control("שלח").isEnabled)
+        val scope = SendScope(app.store.bots().single().getString("credential_revision"), 22, 0)
+        RetryLedger(app, app::retryCipherForTest).use { fresh ->
+            val request = SubmittedMessage("בדיקה", null, JSONObject())
+            assertTrue(fresh.snapshot(scope.credential).needsConfirmation(scope, request))
+        }
         controller.recreate()
         activity = controller.get()
         waitForCount("ממתין לאישור השליחה…")

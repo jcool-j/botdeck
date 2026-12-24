@@ -47,6 +47,9 @@ internal class GcmBotTokenCipher(
 
 private const val TOKEN_KEY_ALIAS = "il.botdeck.app.bot-tokens.v1"
 private val tokenKeyLock = Any()
+internal fun retryCipher(binding: String) =
+    GcmBotTokenCipher("BotDeck manual send v1:$binding") { androidKey("il.botdeck.app.manual-send.v1") }
+
 internal fun scheduleCipher(binding: String) =
     GcmBotTokenCipher("BotDeck schedule v1:$binding") { androidKey("il.botdeck.app.schedules.v1") }
 

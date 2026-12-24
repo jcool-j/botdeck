@@ -32,11 +32,16 @@ internal class OfflineApp : BotDeckApp() {
     override val schedules by lazy {
         ScheduleQueue(this, cipher = { name -> GcmBotTokenCipher(name) { scheduleKey } })
     }
+    @Volatile var failRetryStorage = false
+    fun retryCipherForTest(revision: String): BotTokenCipher {
+        check(!failRetryStorage)
+        return GcmBotTokenCipher(revision) { scheduleKey }
+    }
     override val store by lazy {
         Store(this, object : BotTokenCipher {
             override fun encrypt(botId: Long, token: String) = "fixture-box"
             override fun decrypt(botId: Long, box: String) = "7:fixture"
-        })
+        }, retryCipherFactory = ::retryCipherForTest)
     }
     val accesses = AtomicInteger()
     val adminLoads = AtomicInteger()
