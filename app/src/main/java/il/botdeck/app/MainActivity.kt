@@ -3107,6 +3107,47 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
+    private fun confirmRestriction(bot: JSONObject, chat: JSONObject, id: Long, release: Boolean) {
+        if (currentBot !== bot || (currentChat != null && currentChat !== chat)) return
+        val request = Any()
+        banRequest = request
+        val botId = bot.getLong("id")
+        val chatId = chat.getLong("id")
+        val revision = bot.getString("credential_revision")
+        fun checkContext() {
+            if (banRequest !== request || !store.isCurrentCredential(botId, revision) ||
+                store.chats(botId).none { it.optLong("id") == chatId })
+                throw ApiException("ההקשר השתנה. יש לפתוח את הפעולה מחדש")
+        }
+        fun inspect(): RestrictionReview {
+            checkContext()
+            return reviewRestriction(api(bot), botId, chatId, id, release)
+        }
+        bgTask {
+            val shown = inspect()
+            // Validate the expiry before showing the dialog, and again immediately before writing.
+            shown.payload()
+            post {
+                if (banRequest !== request || !store.isCurrent(bot)) return@post
+                var confirmed = false
+                dialog(shown.action, form(tv(shown.summary(), 16f, INK)),
+                    if (release) "אפס הגבלות" else "השתק משתמש", sensitive = true) {
+                    if (!confirmed) {
+                        confirmed = true
+                        bgTask {
+                            if (inspect() != shown) throw ApiException("פרטי ההגבלות השתנו. יש לבדוק אותם מחדש")
+                            val params = shown.payload()
+                            checkContext()
+                            api(bot).callBool("restrictChatMember", params)
+                            if (release) "ההגבלות אופסו" else "המשתמש הושתק"
+                        }
+                    }
+                }
+            }
+            null
+        }
+    }
+
     private fun restrictDialog(bot: JSONObject, chat: JSONObject, access: ChatAccess, mute: Boolean) {
         val screen = root
         val uid = input("מזהה משתמש", type = InputType.TYPE_CLASS_NUMBER)
@@ -3117,28 +3158,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     if (root === screen) confirmBan(bot, chat, id, release)
                     return
                 }
-                bgTask {
-                    requireOp(bot, chat, ChatOp.RESTRICT)
-                    val params = JSONObject().put("chat_id", chat.optLong("id")).put("user_id", id)
-                    val permissions = JSONObject()
-                    val sendFields = SendKind.entries.map { it.permission } +
-                        listOf("can_add_web_page_previews")
-                    val other = listOf("can_edit_tag", "can_change_info", "can_invite_users", "can_pin_messages", "can_manage_topics")
-                    val client = api(bot)
-                    // Preserve non-messaging rights while muting. Sending all true on release resets the override.
-                    val existing = if (release) null else client.callObj("getChatMember", params)
-                    val full = if (release) null else client.callObj("getChat", JSONObject().put("chat_id", chat.optLong("id")))
-                    val baseline = if (existing?.optString("status") == "restricted") existing else full?.optJSONObject("permissions")
-                    sendFields.forEach { permissions.put(it, release) }
-                    other.forEach { permissions.put(it, release || baseline?.optBoolean(it) == true) }
-                    client.callBool("restrictChatMember", params.put("permissions", permissions).put("use_independent_chat_permissions", true))
-                    if (release) "שוחרר" else "בוצע"
-                }
+                if (root === screen) confirmRestriction(bot, chat, id, release)
             }
             val items = mutableListOf<Pair<String, () -> Unit>>((if (mute) "השתק" else "חסום") to { run(false) })
-            if (mute) items.add("אפס הגבלות אישיות לברירת המחדל" to {
-                menu("לאפס את כל ההגבלות האישיות של המשתמש?", listOf("כן, אפס" to { run(true) }))
-            }) else if (access.allows(ChatOp.UNBAN)) items.add("שחרר חסימה" to { run(true) })
+            if (mute) items.add("אפס הגבלות אישיות לברירת המחדל" to { run(true) }) else if (access.allows(ChatOp.UNBAN)) items.add("שחרר חסימה" to { run(true) })
             menu("מה לעשות?", items)
         }
     }

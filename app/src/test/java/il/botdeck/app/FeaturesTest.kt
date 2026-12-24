@@ -1123,6 +1123,56 @@ class FeaturesTest {
         assertTrue(app.moderationWrites.isEmpty())
     })
 
+    private fun reviewRestrictionDialog(until: Long, release: Boolean = false): AlertDialog {
+        app.panelMember = selfMember("administrator").put("can_restrict_members", true).apply {
+            getJSONObject("user").put("first_name", "Fixture")
+        }
+        app.panelChat = JSONObject("""{"id":-100,"type":"supergroup","title":"פורום","is_forum":true,
+            "permissions":{"can_send_messages":true,"can_pin_messages":true}}""")
+        app.adminTarget = JSONObject("""{"status":"restricted","is_member":true,
+            "user":{"id":42,"is_bot":false,"first_name":"דנה"}}""").put("until_date", until).apply {
+            (SendKind.entries.map { it.permission } + listOf("can_add_web_page_previews", "can_edit_tag",
+                "can_change_info", "can_invite_users", "can_pin_messages", "can_manage_topics"))
+                .forEach { put(it, it in setOf("can_send_messages", "can_pin_messages", "can_manage_topics")) }
+        }
+        openManagementMenu()
+        choose("השתק משתמש")
+        dialog().window!!.decorView.tree().filterIsInstance<EditText>().single().setText("42")
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        choose(if (release) "אפס הגבלות" else "השתק")
+        await { mediaLabel(if (release) "איפוס הגבלות אישיות" else "השתקת משתמש") != null }
+        val summary = mediaLabel("בוט:")!!.text.toString()
+        for (value in listOf("Fixture", "פורום", "דנה", "42", "חבר עם הגבלות אישיות")) assertTrue(summary.contains(value))
+        assertTrue(app.moderationWrites.isEmpty())
+        return dialog()
+    }
+
+    @Test fun mutePreservesExistingExpirationAndOtherPermissions() = runScreen(::mentionForum, {
+        val until = System.currentTimeMillis() / 1000 + 3600
+        val review = reviewRestrictionDialog(until)
+        review.getButton(AlertDialog.BUTTON_POSITIVE).apply { performClick(); performClick() }
+        await { app.moderationWrites.isNotEmpty() }
+        val (method, payload) = app.moderationWrites.single()
+        assertEquals("restrictChatMember", method)
+        assertEquals(until, payload.getLong("until_date"))
+        assertEquals(42L, payload.getLong("user_id"))
+        val permissions = payload.getJSONObject("permissions")
+        assertFalse(permissions.getBoolean("can_send_messages"))
+        assertFalse(permissions.getBoolean("can_edit_tag"))
+        assertTrue(permissions.getBoolean("can_pin_messages"))
+        assertTrue(permissions.getBoolean("can_manage_topics"))
+        assertTrue(payload.getBoolean("use_independent_chat_permissions"))
+    })
+
+    @Test fun changeToExistingRestrictionsInvalidatesConfirmedReset() = runScreen(::mentionForum, {
+        val review = reviewRestrictionDialog(0, release = true)
+        assertTrue(mediaLabel("בוט:")!!.text.contains("כל ההגבלות האישיות"))
+        app.adminTarget!!.put("can_invite_users", true)
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("פרטי ההגבלות השתנו") == true }
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
     private fun openMentionForum() {
         click("Fixture")
         click("פורום")
