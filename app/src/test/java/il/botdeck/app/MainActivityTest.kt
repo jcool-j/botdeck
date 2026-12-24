@@ -38,6 +38,12 @@ internal class OfflineApp : BotDeckApp() {
     val adminLoads = AtomicInteger()
     var protectChat = false
     val downloads = AtomicInteger()
+    var moderation = false
+    @Volatile var restrictRight = true
+    @Volatile var memberId = 42L
+    @Volatile var memberStatus = "member"
+    val memberChecks = AtomicInteger()
+    val moderationWrites = java.util.concurrent.CopyOnWriteArrayList<Pair<String, JSONObject>>()
     @Volatile var downloadBytes = "abc".toByteArray()
     @Volatile var holdDownload = false
     @Volatile var failDownload = false
@@ -99,7 +105,7 @@ internal class OfflineApp : BotDeckApp() {
                     }
                     if (offline) throw java.io.IOException("private")
                     if (JSONObject(body.toString("UTF-8")).optLong("chat_id") == -100L)
-                        """{"ok":true,"result":{"id":-100,"type":"supergroup","is_forum":true}}"""
+                        """{"ok":true,"result":{"id":-100,"title":"פורום","type":"supergroup","is_forum":true}}"""
                     else """{"ok":true,"result":{"id":22,"type":"private","has_protected_content":$protectChat}}"""
                 }
                 "getChatAdministrators" -> {
@@ -108,7 +114,17 @@ internal class OfflineApp : BotDeckApp() {
                     """{"ok":true,"result":[{"status":"administrator","user":{"id":80,"first_name":"מנהל","username":"TeamAdmin"}},
                         {"status":"administrator","is_anonymous":true,"user":{"id":81,"first_name":"מוסתר"}}]}"""
                 }
-                "getChatMember" -> """{"ok":true,"result":{"status":"member"}}"""
+                "getChatMember" -> if (!moderation) """{"ok":true,"result":{"status":"member"}}"""
+                else if (JSONObject(body.toString("UTF-8")).getLong("user_id") == 7L)
+                    """{"ok":true,"result":{"status":"administrator","can_restrict_members":$restrictRight,"user":{"id":7,"is_bot":true,"first_name":"Fixture"}}}"""
+                else {
+                    memberChecks.incrementAndGet()
+                    """{"ok":true,"result":{"status":"$memberStatus","user":{"id":$memberId,"is_bot":false,"first_name":"דנה"}}}"""
+                }
+                "banChatMember", "unbanChatMember" -> {
+                    moderationWrites.add(target.path.substringAfterLast('/') to JSONObject(body.toString("UTF-8")))
+                    """{"ok":true,"result":true}"""
+                }
                 "getFile" -> {
                     downloads.incrementAndGet()
                     """{"ok":true,"result":{"file_path":"documents/test.pdf","file_size":${downloadBytes.size}}}"""

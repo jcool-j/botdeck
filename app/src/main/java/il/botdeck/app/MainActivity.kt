@@ -140,6 +140,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             null
         }
     }
+    @Volatile private var banRequest: Any? = null
     private var pendingUpload: Bundle? = null
     private var fileConfirmation: AlertDialog? = null
     private val dark get() = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
@@ -326,6 +327,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     override fun onPause() {
+        banRequest = null
         mediaSession?.changed = null
         super.onPause()
     }
@@ -492,6 +494,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun screen(title: String, back: (() -> Unit)? = null, actions: List<Pair<String, () -> Unit>> = emptyList(),
                        isChat: Boolean = false, subtitle: String? = null, avatarId: Long? = null,
                        onIdentity: (() -> Unit)? = null, dialogList: ListView? = null): LinearLayout {
+        banRequest = null
         closeMedia()
         devicePanel?.dispose()
         devicePanel = null
@@ -997,6 +1000,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private fun openDeviceSearch(bot: JSONObject) {
+        banRequest = null
         closeMedia()
         if (!store.isCurrent(bot)) { showBots(); return }
         val previous = deviceState?.takeIf { it.belongsTo(bot) }
@@ -2777,15 +2781,59 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         menu("פעולות צ'אט: ${chatTitle(chat)}", items)
     }
 
+    private fun confirmBan(bot: JSONObject, chat: JSONObject, id: Long, release: Boolean) {
+        if (currentBot !== bot || (currentChat != null && currentChat !== chat)) return
+        val request = Any()
+        banRequest = request
+        val botId = bot.getLong("id")
+        val chatId = chat.getLong("id")
+        val revision = bot.getString("credential_revision")
+        fun checkContext() {
+            if (banRequest !== request || !store.isCurrentCredential(botId, revision) ||
+                bot.optLong("id") != botId || bot.optString("credential_revision") != revision ||
+                chat.optLong("id") != chatId) throw ApiException("ההקשר השתנה. יש לפתוח את הפעולה מחדש")
+        }
+        fun inspect(): BanReview {
+            checkContext()
+            return reviewBan(api(bot), botId, chatId, id, release)
+        }
+        bgTask {
+            val shown = inspect()
+            post {
+                if (banRequest !== request || !store.isCurrent(bot)) return@post
+                var confirmed = false
+                dialog(shown.action, form(tv(shown.summary(), 16f, INK)),
+                    if (release) "שחרר חסימה" else "חסום משתמש", sensitive = true) {
+                    if (!confirmed) {
+                        confirmed = true
+                        bgTask {
+                            if (inspect() != shown) throw ApiException("פרטי הפעולה השתנו. יש לבדוק אותם מחדש")
+                            val params = JSONObject().put("chat_id", chatId).put("user_id", id)
+                            if (release) params.put("only_if_banned", true)
+                            checkContext()
+                            api(bot).callBool(if (release) "unbanChatMember" else "banChatMember", params)
+                            if (release) "החסימה הוסרה" else "המשתמש נחסם"
+                        }
+                    }
+                }
+            }
+            null
+        }
+    }
+
     private fun restrictDialog(bot: JSONObject, chat: JSONObject, access: ChatAccess, mute: Boolean) {
+        val screen = root
         val uid = input("מזהה משתמש", type = InputType.TYPE_CLASS_NUMBER)
         dialog(if (mute) "השתקה / שחרור" else "חסימה / שחרור", form(uid), "המשך") {
             val id = uid.text.toString().toLongOrNull()?.takeIf { it > 0 } ?: throw ApiException("נדרש מזהה משתמש חיובי")
-            fun run(release: Boolean) = bgTask {
-                val op = if (mute) ChatOp.RESTRICT else if (release) ChatOp.UNBAN else ChatOp.BAN
-                requireOp(bot, chat, op)
-                val params = JSONObject().put("chat_id", chat.optLong("id")).put("user_id", id)
-                if (mute) {
+            fun run(release: Boolean) {
+                if (!mute) {
+                    if (root === screen) confirmBan(bot, chat, id, release)
+                    return
+                }
+                bgTask {
+                    requireOp(bot, chat, ChatOp.RESTRICT)
+                    val params = JSONObject().put("chat_id", chat.optLong("id")).put("user_id", id)
                     val permissions = JSONObject()
                     val sendFields = SendKind.entries.map { it.permission } +
                         listOf("can_add_web_page_previews")
@@ -2798,9 +2846,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     sendFields.forEach { permissions.put(it, release) }
                     other.forEach { permissions.put(it, release || baseline?.optBoolean(it) == true) }
                     client.callBool("restrictChatMember", params.put("permissions", permissions).put("use_independent_chat_permissions", true))
-                } else api(bot).callBool(if (release) "unbanChatMember" else "banChatMember",
-                    if (release) params.put("only_if_banned", true) else params)
-                if (release) "שוחרר" else "בוצע"
+                    if (release) "שוחרר" else "בוצע"
+                }
             }
             val items = mutableListOf<Pair<String, () -> Unit>>((if (mute) "השתק" else "חסום") to { run(false) })
             if (mute) items.add("אפס הגבלות אישיות לברירת המחדל" to {

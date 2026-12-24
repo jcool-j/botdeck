@@ -764,6 +764,73 @@ class FeaturesTest {
         save(22, 20, JSONObject("""{"id":7,"first_name":"Fixture","is_bot":true}"""), "לעריכה", true)
     }
 
+    private fun reviewMember(release: Boolean = false): AlertDialog {
+        app.moderation = true
+        if (release) app.memberStatus = "kicked"
+        click("Fixture")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(80))
+        control("אפשרויות עבור פורום").performClick()
+        await { dialog()?.isShowing == true }
+        choose("חסום משתמש")
+        dialog().window!!.decorView.tree().filterIsInstance<EditText>().single().setText("42")
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        choose(if (release) "שחרר חסימה" else "חסום")
+        await { mediaLabel(if (release) "שחרור חסימה" else "חסימת משתמש") != null }
+        val review = dialog()
+        val summary = mediaLabel("בוט:")!!
+        assertEquals(View.LAYOUT_DIRECTION_RTL, review.window!!.decorView.layoutDirection)
+        for (value in listOf("Fixture", "7", "פורום", "-100", "דנה", "42")) assertTrue(summary.text.contains(value))
+        assertTrue(app.moderationWrites.isEmpty())
+        assertEquals(1, app.memberChecks.get())
+        return review
+    }
+
+    @Test @Config(qualifiers = "en-rUS-w320dp-h520dp")
+    fun banRequiresNamedConfirmationAndFreshMemberThenRunsOnce() = runScreen(::mentionForum, {
+        val review = reviewMember()
+        review.getButton(AlertDialog.BUTTON_POSITIVE).apply { performClick(); performClick() }
+        await { app.moderationWrites.isNotEmpty() }
+        val (method, params) = app.moderationWrites.single()
+        assertEquals(2, app.memberChecks.get())
+        assertEquals("banChatMember", method)
+        assertEquals(-100L, params.getLong("chat_id"))
+        assertEquals(42L, params.getLong("user_id"))
+    })
+
+    @Test fun revokedRestrictionRightStopsConfirmedBan() = runScreen(::mentionForum, {
+        val review = reviewMember()
+        app.restrictRight = false
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("אין לבוט הרשאה") == true }
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun changedTargetStopsConfirmedUnban() = runScreen(::mentionForum, {
+        val review = reviewMember(true)
+        app.memberId = 43
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("לא ניתן לאמת") == true }
+        assertEquals(2, app.memberChecks.get())
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun changedBotCredentialInvalidatesConfirmation() = runScreen(::mentionForum, {
+        val review = reviewMember()
+        app.store.saveBot(JSONObject("""{"id":7,"first_name":"Replaced"}"""), "7:replacement")
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { ShadowToast.getTextOfLatestToast()?.contains("ההקשר השתנה") == true }
+        assertTrue(app.moderationWrites.isEmpty())
+        assertEquals(1, app.memberChecks.get())
+    })
+
+    @Test fun cancellingBanReviewNeverWrites() = runScreen(::mentionForum, {
+        val review = reviewMember()
+        review.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+        await { !review.isShowing }
+        assertEquals(1, app.memberChecks.get())
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
     private fun openMentionForum() {
         click("Fixture")
         click("פורום")
