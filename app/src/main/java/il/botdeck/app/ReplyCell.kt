@@ -17,6 +17,7 @@ import kotlin.math.abs
 
 /** Track the entire cell including reply previews, without intercepting taps or vertical scroll. */
 internal class ReplyCell(context: Context) : LinearLayout(context) {
+    var binding: BubbleBinding? = null
     var onReply: (() -> Unit)? = null
     private val density = resources.displayMetrics.density
     private val startDistance = resources.displayMetrics.xdpi * .4f / 2.54f

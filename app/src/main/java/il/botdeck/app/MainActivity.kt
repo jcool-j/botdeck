@@ -1219,10 +1219,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         var match: View? = null
         val scroll = content.parent as ScrollView
         val position = resumeAt ?: if (!scrollToEnd) readingPosition(content) else null
-        content.removeAllViews()
+        val rows = MessageRows(content)
         val msgs = store.messages(bot.optLong("id"), chat.optLong("id"))
             .filter { it.optLong("thread") == draft.threadId }
-        if (msgs.isEmpty()) content.addView(tv("עדיין אין הודעות", 14f, Color.WHITE).apply {
+        if (msgs.isEmpty()) rows.add(tv("עדיין אין הודעות", 14f, Color.WHITE).apply {
             background = bg(SERVICE, 14)
             setPadding(dp(14), dp(5), dp(14), dp(5))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1231,16 +1231,21 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         })
         var previousDay = ""
         val dayFmt = SimpleDateFormat("d MMMM yyyy", Locale.forLanguageTag("he"))
+        val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+        val days = msgs.map { m ->
+            val sec = m.optLong("date")
+            if (sec > 0) dayFmt.format(Date(sec * 1000)) else ""
+        }
         val width = (resources.displayMetrics.widthPixels * 0.78).toInt().coerceAtMost(dp(480))
         fun bubbleText() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         val group = chat.optString("type") in setOf("group", "supergroup")
         val byId = msgs.filter { it.optLong("id") > 0 }.associateBy { it.optLong("id") }
         msgs.forEachIndexed { index, m ->
             val sec = m.optLong("date")
-            val day = if (sec > 0) dayFmt.format(Date(sec * 1000)) else ""
+            val day = days[index]
             if (day.isNotEmpty() && day != previousDay) {
                 previousDay = day
-                content.addView(tv(day, 13f, Color.WHITE, true).apply {
+                rows.add(rows.takeDate(day) ?: tv(day, 13f, Color.WHITE, true).apply {
                     background = bg(SERVICE, 14)
                     setPadding(dp(10), dp(3), dp(10), dp(4))
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1250,14 +1255,26 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
             val out = m.optBoolean("outgoing")
             val service = m.optBoolean("service") || m.optLong("id") <= 0
-            fun adjacent(other: JSONObject?): Boolean = !service && other != null &&
-                !other.optBoolean("service") && other.optLong("id") > 0 &&
-                other.optBoolean("outgoing") == out && other.optLong("from_id") == m.optLong("from_id") &&
-                sec > 0 && kotlin.math.abs(other.optLong("date") - sec) <= 300 &&
-                dayFmt.format(Date(other.optLong("date") * 1000)) == day
-            val above = adjacent(msgs.getOrNull(index - 1))
-            val below = adjacent(msgs.getOrNull(index + 1))
+            fun adjacent(neighbor: Int): Boolean {
+                val other = msgs.getOrNull(neighbor) ?: return false
+                return !service && !other.optBoolean("service") && other.optLong("id") > 0 &&
+                    other.optBoolean("outgoing") == out && other.optLong("from_id") == m.optLong("from_id") &&
+                    sec > 0 && kotlin.math.abs(other.optLong("date") - sec) <= 300 && days[neighbor] == day
+            }
+            val above = adjacent(index - 1)
+            val below = adjacent(index + 1)
+            val sourceId = if (m.optBoolean("external_reply")) 0L else m.optLong("reply_to")
+            val id = m.optLong("id")
+            val time = if (sec > 0) timeFmt.format(Date(sec * 1000)) else ""
+            val binding = BubbleBinding(m, byId[sourceId], above, below, focusId == id, width, time)
+            val existing = rows.takeCell(id, binding)
+            if (existing != null) {
+                if (id == focusId) match = existing
+                rows.add(existing)
+                return@forEachIndexed
+            }
             val bubble = ReplyCell(this).apply {
+                this.binding = binding
                 if (m.optLong("id") > 0) tag = m.optLong("id")
                 orientation = LinearLayout.VERTICAL
                 minimumWidth = dp(56)
@@ -1272,7 +1289,6 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             if (group && !out && !service && !above) bubble.addView(tv(m.optString("from"), 14f, TEAL, true).apply {
                 maxWidth = width; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
             }, bubbleText())
-            val sourceId = if (m.optBoolean("external_reply")) 0L else m.optLong("reply_to")
             if (sourceId > 0 || m.has("quote") || m.optBoolean("external_reply")) {
                 val source = byId[sourceId]
                 val snippet = m.optString("quote").ifBlank { source?.optString("text").orEmpty() }
@@ -1316,7 +1332,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 })
             }
             if (!service) {
-                val clock = tv(msgClock(sec) + if (out) "  ✓" else "", 12f,
+                val clock = tv(time + if (out) "  ✓" else "", 12f,
                     if (out) color("#397437", "#D2E9FF") else MUTED).apply {
                     textDirection = View.TEXT_DIRECTION_LTR
                 }
@@ -1351,8 +1367,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 bubble.isActivated = true
                 (bubble.background as? GradientDrawable)?.setStroke(dp(2), TEAL)
             }
-            content.addView(bubble)
+            rows.add(bubble)
         }
+        rows.applyChanges()
         showReturnButton(content)
         chatSearch?.refresh()
         scroll.post {
