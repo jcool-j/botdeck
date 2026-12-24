@@ -2,7 +2,7 @@ package il.botdeck.app
 
 /** Telegram remains the authority; this is a fail-closed client policy for supported chats. */
 internal enum class ChatKind { PRIVATE, GROUP, SUPERGROUP, CHANNEL, UNKNOWN }
-internal enum class BotRole { OWNER, ADMIN, MEMBER, RESTRICTED, LEFT, UNKNOWN }
+internal enum class BotRole { OWNER, ADMIN, MEMBER, RESTRICTED, LEFT, BANNED, UNKNOWN }
 internal enum class ChatOp { INFO, TITLE, INVITE, BAN, UNBAN, RESTRICT, PROMOTE, PIN, LEAVE }
 internal enum class SendKind(val permission: String) {
     TEXT("can_send_messages"), PHOTO("can_send_photos"), DOCUMENT("can_send_documents"),
@@ -18,7 +18,7 @@ internal data class ChatAccess(
     private val admin get() = role == BotRole.OWNER || role == BotRole.ADMIN
     private val group get() = kind == ChatKind.GROUP || kind == ChatKind.SUPERGROUP
     private val managedChat get() = group || kind == ChatKind.CHANNEL
-    private val present get() = admin || role == BotRole.MEMBER ||
+    val present get() = admin || role == BotRole.MEMBER ||
         (role == BotRole.RESTRICTED && memberWhenRestricted)
 
     fun hasRight(right: String): Boolean = role == BotRole.OWNER || role == BotRole.ADMIN && right in rights
@@ -55,13 +55,18 @@ internal data class ChatAccess(
         }
     }
 
+    val canDeleteOthers get() = !directMessages && when (kind) {
+        ChatKind.GROUP -> admin
+        ChatKind.SUPERGROUP, ChatKind.CHANNEL -> hasRight("can_delete_messages")
+        else -> false
+    }
+
     fun canDelete(own: Boolean, date: Long, now: Long, dice: Boolean, undeletable: Boolean): Boolean {
         if (directMessages || date <= 0 || now - date !in 0 until 172800L || undeletable) return false
         return when (kind) {
             ChatKind.PRIVATE -> !privateBlocked && role != BotRole.LEFT && (!dice || now - date > 86400L)
-            ChatKind.GROUP -> admin || present && own
-            ChatKind.SUPERGROUP -> hasRight("can_delete_messages") || present && own
-            ChatKind.CHANNEL -> hasRight("can_delete_messages") || own && hasRight("can_post_messages")
+            ChatKind.GROUP, ChatKind.SUPERGROUP -> canDeleteOthers || present && own
+            ChatKind.CHANNEL -> canDeleteOthers || own && hasRight("can_post_messages")
             else -> false
         }
     }

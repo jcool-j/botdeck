@@ -70,6 +70,52 @@ class TelegramApiTest {
         assertTrue(conn.closed)
     }
 
+    @Test fun uploadCountsPayloadBytesSeparatelyFromAcknowledgement() {
+        val events = mutableListOf<Pair<Int, Boolean>>()
+        val bytes = ByteArray(1024 * 1024 + 7)
+        assertThrows(ApiException::class.java) {
+            api(null).upload("sendDocument", "document", "test", "application/octet-stream", bytes.inputStream()) { n, done ->
+                events.add(n to done)
+            }
+        }
+        assertEquals(listOf(524288 to false, 1048576 to false, bytes.size to true), events)
+        assertTrue(conn.closed)
+    }
+
+    @Test fun uploadCancellationAndFirstWriteAreMutuallyExclusive() {
+        val draft = Composer("fixture", 22)
+        val first = UploadAttempt(draft, null)
+        assertTrue(first.cancel())
+        assertFalse(first.startWriting { fail("Cancelled before claim") })
+        val cancelled = first.run({ error("private") }, { fail() })
+        assertFalse(cancelled.uncertain)
+        assertFalse(cancelled.accepted)
+        assertEquals("שליחת הקובץ בוטלה", cancelled.label)
+        val second = UploadAttempt(draft, null)
+        assertTrue(second.startWriting { assertFalse(second.cancel()) })
+        assertFalse(second.cancel())
+        val unknown = second.run({ throw IOException("private") }, { fail() })
+        assertTrue(unknown.uncertain)
+        assertFalse(unknown.label.contains("private"))
+    }
+
+    @Test fun mismatchedFileAcknowledgementsStayUncertainAndLocalFailureIsNotARetry() {
+        val draft = Composer("fixture", -100, 20)
+        fun submit(response: String): UploadResult {
+            val attempt = UploadAttempt(draft, null)
+            assertTrue(attempt.startWriting {})
+            return attempt.run({ JSONObject(response) }, { error("storage") })
+        }
+        for (response in listOf("{}", """{"message_id":1,"chat":{"id":-101}}""",
+            """{"message_id":2,"chat":{"id":-100,"type":"supergroup"},"is_topic_message":true,"message_thread_id":10}""")) {
+            assertTrue(submit(response).uncertain)
+        }
+        val result = submit("""{"message_id":7,"chat":{"id":-100}}""")
+        assertTrue(result.accepted)
+        assertFalse(result.uncertain)
+        assertTrue(result.label.contains("השמירה במכשיר נכשלה"))
+    }
+
     @Test fun unknownSizeIsBoundedEvenWithoutMetadata() {
         val infinite = object : InputStream() {
             override fun read() = 0

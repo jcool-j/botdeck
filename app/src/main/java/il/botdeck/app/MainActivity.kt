@@ -47,48 +47,68 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun activeWallpaperChat(): WallpaperChat? = currentBot?.let { bot -> currentChat?.let { wallpaperChat(bot, it) } }
     private val ui = Handler(Looper.getMainLooper())
     private var root: LinearLayout? = null
+    private data class RetainedScreen(
+        val revision: String,
+        val list: DialogPosition?,
+        val composer: Composer?,
+        val reading: ReadingPosition? = null,
+        val search: DeviceSearchState? = null,
+        val media: MediaSession? = null
+    )
+    private var deviceState: DeviceSearchState? = null
+    private var devicePanel: DeviceSearchPanel? = null
+    private data class DialogPosition(val id: Long?, val index: Int, val offset: Int)
+    private var listPosition: DialogPosition? = null
+    private var dialogs: DialogAdapter? = null
+
+    private fun captureList() {
+        val list = dialogs?.list ?: return
+        val first = list.getChildAt(0) ?: return
+        listPosition = DialogPosition(first.tag as? Long, list.firstVisiblePosition, first.top - list.paddingTop)
+    }
     private var currentBot: JSONObject? = null
     private var currentChat: JSONObject? = null
     // Non-null for a chat opened from local search, including a chat-title-only match.
     private data class LocalSearchView(val messageId: Long?)
     private var localSearchView: LocalSearchView? = null
     private var draft = Composer("", 0)
-    private var activeInput: EditText? = null
+    @Volatile private var activeInput: EditText? = null
+    private var chatSearch: ChatSearchPanel? = null
     private val accessByChat = mutableMapOf<Pair<Long, Long>, ChatAccess>() // UI thread only
     private fun accessKey(bot: JSONObject, chat: JSONObject) = bot.optLong("id") to chat.optLong("id")
-    private fun keysTrue(json: JSONObject) = json.keys().asSequence().filter { json.optBoolean(it) }.toSet()
-    private fun loadAccess(bot: JSONObject, chat: JSONObject): ChatAccess {
-        val client = api(bot)
-        val cid = chat.optLong("id")
-        val full = client.callObj("getChat", JSONObject().put("chat_id", cid))
-        val kind = when (full.optString("type")) {
-            "private" -> ChatKind.PRIVATE; "group" -> ChatKind.GROUP; "supergroup" -> ChatKind.SUPERGROUP
-            "channel" -> ChatKind.CHANNEL; else -> ChatKind.UNKNOWN
-        }
-        val self = if (kind in setOf(ChatKind.PRIVATE, ChatKind.UNKNOWN)) JSONObject() else
-            client.callObj("getChatMember", JSONObject().put("chat_id", cid).put("user_id", bot.optLong("id")))
-        val role = when (self.optString("status")) {
-            "creator" -> BotRole.OWNER; "administrator" -> BotRole.ADMIN; "member" -> BotRole.MEMBER
-            "restricted" -> BotRole.RESTRICTED; "left", "kicked" -> BotRole.LEFT; else -> BotRole.UNKNOWN
-        }
-        val reactions = full.optJSONArray("available_reactions")?.let { values ->
-            (0 until values.length()).mapNotNull { values.optJSONObject(it)?.optString("emoji") }.filter { it.isNotEmpty() }.toSet()
-        }
-        return ChatAccess(kind, role, keysTrue(self), full.optJSONObject("permissions")?.let { permissions ->
-                if (!permissions.has("can_react_to_messages") && permissions.optBoolean("can_send_messages"))
-                    keysTrue(permissions) + "can_react_to_messages" else keysTrue(permissions)
-            },
-            self.optBoolean("is_member"), chat.optBoolean("bot_blocked"), full.optBoolean("has_protected_content"),
-            reactions, full.optBoolean("is_direct_messages"))
-    }
+    private fun loadAccess(bot: JSONObject, chat: JSONObject, target: SendScope? = null): ChatAccess =
+        fetchChatAccess(api(bot), bot, chat, target)
     private fun accessNow(bot: JSONObject, chat: JSONObject): ChatAccess = loadAccess(bot,
         store.chats(bot.optLong("id")).firstOrNull { it.optLong("id") == chat.optLong("id") } ?: chat)
-    private fun requireOp(bot: JSONObject, chat: JSONObject, op: ChatOp): ChatAccess = accessNow(bot, chat).also {
+    private fun managementAccess(bot: JSONObject, chat: JSONObject): ChatAccess {
+        val cid = chat.getLong("id")
+        val current = store.chats(bot.getLong("id")).firstOrNull { it.optLong("id") == cid }
+        if (current == null || current.optString("type") != chat.optString("type"))
+            throw ApiException("הצ׳אט השתנה. יש לפתוח את הפעולה מחדש")
+        return loadAccess(bot, current)
+    }
+    private fun requireOp(bot: JSONObject, chat: JSONObject, op: ChatOp): ChatAccess = managementAccess(bot, chat).also {
         if (!it.allows(op)) throw ApiException("לבוט אין הרשאה לפעולה הזאת בצ'אט")
     }
     private fun requireSend(bot: JSONObject, chat: JSONObject, kind: SendKind): ChatAccess = accessNow(bot, chat).also {
         if (!it.canSend(kind)) throw ApiException("לבוט אין הרשאת שליחה מתאימה בצ'אט")
     }
+    // A quote may outlive a change of permissions or local history while the picker is open.
+    // Plain replies carry only an ID and remain available for protected messages.
+    private fun checkQuote(bot: JSONObject, owner: Composer, access: ChatAccess, params: JSONObject) {
+        val reply = params.optJSONObject("reply_parameters") ?: return
+        if (!reply.has("quote")) return
+        val denied = "הציטוט מוגן או שהמקור השתנה. יש לבטל את הציטוט"
+        if (access.protectedChat || !store.isCurrent(bot)) throw ApiException(denied)
+        val source = store.messages(bot.getLong("id"), owner.chatId).firstOrNull {
+            it.optLong("id") == reply.optLong("message_id") && it.optLong("thread") == owner.threadId
+        }
+        if (source == null || source.optBoolean("protected") ||
+            !source.quotableText().startsWith(reply.getString("quote"), reply.getInt("quote_position"))) {
+            throw ApiException(denied)
+        }
+    }
+
     private fun withAccess(bot: JSONObject, chat: JSONObject, show: (ChatAccess) -> Unit) {
         val owner = draft
         val screenBot = currentBot?.optLong("id")
@@ -104,7 +124,12 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             null
         }
     }
+    private var permissionSheet: AlertDialog? = null
+    private var permissionTarget: Pair<Long, Long>? = null
+    @Volatile private var banRequest: Any? = null
+    @Volatile private var adminRequest: Any? = null
     private var pendingUpload: Bundle? = null
+    private var fileConfirmation: AlertDialog? = null
     private val dark get() = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     private fun color(light: String, night: String) = Color.parseColor(if (dark) night else light)
     // Adapted from Telegram Android ThemeColors and darkblue.attheme. See docs/telegram.
@@ -172,7 +197,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         scaleType = ImageView.ScaleType.FIT_CENTER
         setImageDrawable(if (kind == "back") TelegramBack(ink, resources.displayMetrics.density) else glyph(when (kind) {
             "add" -> if (currentBot == null) R.drawable.tg_outline_add_account else R.drawable.tg_filled_fab_compose_32
+            "search" -> R.drawable.tg_outline_header_search
             "wallpaper" -> R.drawable.tg_msg_gallery
+            "return" -> R.drawable.tg_menu_reply
             "send" -> R.drawable.tg_send_plane_24
             "save" -> R.drawable.tg_ic_ab_done
             "attach" -> R.drawable.tg_msg_input_attach2
@@ -203,13 +230,21 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val bots = store.bots()
         bots.forEach { updates.startPolling(it) }
         val restoreBot = savedInstanceState?.getLong("active_bot")?.let { id ->
-            bots.find { it.optLong("id") == id && !it.optBoolean("credentials_unavailable") }
+            val revision = savedInstanceState.getBundle("active_local_search")?.getString("revision")
+            bots.find { it.optLong("id") == id && !it.optBoolean("credentials_unavailable") &&
+                (revision == null || it.optString("credential_revision") == revision) }
         }
         val restoreChat = savedInstanceState?.getLong("active_chat")?.let { id ->
             restoreBot?.let { store.chats(it.optLong("id")).find { chat -> chat.optLong("id") == id } }
         }
+        val previousScreen = lastNonConfigurationInstance as? RetainedScreen
+        val retained = previousScreen?.takeIf {
+            it.revision == restoreBot?.optString("credential_revision")
+        }
+        listPosition = retained?.list
+        deviceState = retained?.search?.takeIf { restoreBot != null && it.belongsTo(restoreBot) }
         if (restoreBot != null && restoreChat != null) {
-            val previous = lastNonConfigurationInstance as? Composer
+            val previous = retained?.composer
             if (previous?.revision == restoreBot.optString("credential_revision") && previous.chatId == restoreChat.optLong("id")) {
                 draft = previous
                 currentBot = restoreBot
@@ -219,23 +254,41 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 LocalSearchView(state.getLong("message").takeIf { state.containsKey("message") })
             }
             showChat(restoreBot, restoreChat, threadId = savedInstanceState?.getLong("active_thread") ?: 0,
-                fromSearch = search)
+                fromSearch = search, resumeAt = retained?.reading?.takeIf { previous === draft })
         }
+        else if (restoreBot != null && deviceState != null) openDeviceSearch(restoreBot)
         else if (restoreBot != null) showChats(restoreBot) else showBots()
         if (savedInstanceState?.getBoolean("wallpaper_gallery_open") == true) pendingWallpaper = activeWallpaperChat()
         pendingUpload = savedInstanceState?.getBundle("upload")
+        previousScreen?.media?.let { session ->
+            if (retained?.composer === draft && session.target.scope == draft.scope &&
+                session.target.botId == currentBot?.optLong("id")) mediaSession = session
+            else session.close()
+        }
         if (!migrated) toast("לא ניתן להצפין טוקנים ישנים. הטוקנים לא נמחקו, נסה לפתוח מחדש את האפליקציה.")
     }
 
-    override fun onRetainNonConfigurationInstance(): Any? = draft.takeIf { currentChat != null }
+    override fun onRetainNonConfigurationInstance(): Any? {
+        val bot = currentBot ?: return null
+        captureList()
+        devicePanel?.capture()
+        rememberInput()
+        val active = draft.takeIf { currentChat != null }
+        return RetainedScreen(bot.getString("credential_revision"), listPosition, active,
+            if (active != null) root?.let(::readingPosition) else null, deviceState,
+            mediaSession?.also { it.changed = null; mediaSession = null })
+    }
 
     @Suppress("DEPRECATION")
     @Deprecated("Legacy back navigation for Android 8 and later")
     override fun onBackPressed() {
         val bot = currentBot
         when {
+            mediaSession != null -> closeMedia()
+            chatSearch != null -> chatSearch?.close()
             bot == null -> super.onBackPressed()
-            currentChat != null -> showChats(bot)
+            devicePanel != null -> showChats(bot)
+            currentChat != null -> backFromChat(bot)
             else -> showBots()
         }
     }
@@ -247,6 +300,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         outState.putLong("active_thread", draft.threadId)
         localSearchView?.let { search ->
             outState.putBundle("active_local_search", Bundle().apply {
+                putString("revision", currentBot?.optString("credential_revision"))
                 search.messageId?.let { putLong("message", it) }
             })
         }
@@ -254,7 +308,28 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         outState.putBoolean("wallpaper_gallery_open", pendingWallpaper != null)
     }
 
+    override fun onResume() {
+        super.onResume()
+        mediaSession?.let { observeMedia(it) }
+    }
+
+    override fun onPause() {
+        banRequest = null
+        adminRequest = null
+        mediaSession?.changed = null
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        activeInput = null
+        permissionSheet?.dismiss()
+        closeMedia()
+        fileConfirmation?.dismiss()
+        fileConfirmation = null
+        devicePanel?.dispose()
+        devicePanel = null
+        chatSearch?.dispose()
+        chatSearch = null
         if (app.listener === this) app.listener = null
         ui.removeCallbacksAndMessages(null)
         super.onDestroy()
@@ -303,11 +378,21 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private val refresh = Runnable {
         val bot = currentBot ?: return@Runnable
         val chat = currentChat
-        if (chat == null) showChats(bot) else showChat(bot, chat, keepScroll = true)
+        when {
+            chat != null -> showChat(bot, chat, keepScroll = true)
+            devicePanel != null -> devicePanel?.refresh()
+            else -> dialogs?.refresh() ?: showChats(bot)
+        }
     }
 
     override fun onChanged(botId: Long, chatId: Long, roleChanged: Boolean) {
-        if (roleChanged) accessByChat.remove(botId to chatId)
+        mediaSession?.target?.let {
+            if (it.botId == botId && it.scope.chat == chatId && !it.available(store)) closeMedia()
+        }
+        if (roleChanged) {
+            accessByChat.remove(botId to chatId)
+            if (permissionTarget == (botId to chatId)) permissionSheet?.dismiss()
+        }
         val bot = currentBot?.takeIf { it.optLong("id") == botId } ?: return
         val chat = currentChat
         if (chat != null && chat.optLong("id") != chatId) return
@@ -347,7 +432,37 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             .apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
         setOnClickListener { onClick() }
     }
-    private fun input(hint: String, multi: Boolean = false, type: Int = InputType.TYPE_CLASS_TEXT) = EditText(this).apply {
+    private fun rememberInput() {
+        val field = activeInput as? ComposerField ?: return
+        if (field.owner !== draft || chatSearch != null || !field.isEnabled || field.selectionStart < 0) return
+        field.position.apply {
+            start = field.selectionStart
+            end = field.selectionEnd
+            focus = field.hasFocus()
+        }
+    }
+
+    private class ComposerField(context: android.content.Context, val owner: Composer) : EditText(context) {
+        val position = owner.position
+        var renderDelivery: (() -> Unit)? = null
+
+        // Follow Telegram ChatActivityEnterView.setFieldFocused: respect touch exploration.
+        fun restorePosition() {
+            if (position.focus && context.getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+                    ?.isTouchExplorationEnabled != true) requestFocus()
+            fun offset(index: Int) = if (index < 0) length() else index.coerceAtMost(length())
+            setSelection(offset(position.start), offset(position.end))
+        }
+
+        var cursorChanged: (() -> Unit)? = null
+        override fun onSelectionChanged(start: Int, end: Int) {
+            super.onSelectionChanged(start, end)
+            cursorChanged?.invoke()
+        }
+    }
+
+    private fun input(hint: String, multi: Boolean = false, type: Int = InputType.TYPE_CLASS_TEXT,
+                      field: EditText = EditText(this)) = field.apply {
         this.hint = hint; textSize = 16f; background = bg(BG, 14)
         minHeight = dp(48)
         layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -371,8 +486,17 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
     private fun screen(title: String, back: (() -> Unit)? = null, actions: List<Pair<String, () -> Unit>> = emptyList(),
                        isChat: Boolean = false, subtitle: String? = null, avatarId: Long? = null,
-                       onIdentity: (() -> Unit)? = null): LinearLayout {
+                       onIdentity: (() -> Unit)? = null, dialogList: ListView? = null): LinearLayout {
+        banRequest = null
+        adminRequest = null
+        permissionSheet?.dismiss()
+        closeMedia()
+        devicePanel?.dispose()
+        devicePanel = null
+        chatSearch?.dispose()
+        chatSearch = null
         connectionLabels.clear()
+        dialogs = null
         val outer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(if (isChat) CHAT_BG else BG)
             layoutDirection = View.LAYOUT_DIRECTION_RTL; textDirection = View.TEXT_DIRECTION_FIRST_STRONG_RTL
@@ -414,6 +538,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         actions.filterNot { it === add }.forEach { (label, fn) ->
             val kind = when (label) {
                 "רקע הצ'אט" -> "wallpaper"
+                "חיפוש בשיחה" -> "search"
                 "ניהול הבוט" -> "settings"
                 else -> "more"
             }
@@ -430,32 +555,69 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             orientation = LinearLayout.VERTICAL; setPadding(0, dp(if (isChat) 10 else 0), 0, dp(8))
             if (isChat) gravity = Gravity.BOTTOM
         }
-        scroll.addView(content)
+        if (dialogList == null) scroll.addView(content) else dialogList.addHeaderView(content, null, true)
         if (isChat) {
             val frame = FrameLayout(this)
             frame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+            val floating = FrameLayout(this).apply { tag = "chat_side_controls" }
+            frame.addView(floating, FrameLayout.LayoutParams(-1, -1))
+            val owner = draft
+            val returnButton = iconButton("return", "חזרה להודעה שממנה קפצתם", TEAL, SURFACE) {
+                if (root === content) owner.returnMessageId?.let { id ->
+                    owner.returnMessageId = null
+                    showReturnButton(content)
+                    revealMessage(content, id)
+                }
+            }.apply {
+                tag = RETURN_BUTTON
+                elevation = dp(3).toFloat()
+                visibility = View.GONE
+            }
+            floating.addView(returnButton, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = dp(10); bottomMargin = dp(64)
+            })
             val bottom = iconButton("back", "חזרה לתחתית השיחה", INK, SURFACE) {
-                scroll.smoothScrollTo(0, content.height)
+                owner.returnMessageId = null
+                returnButton.visibility = View.GONE
+                if (owner.window.hasNewer) restoreWindow(content, ReadingPosition.BOTTOM)
+                else scroll.smoothScrollTo(0, content.height)
             }.apply {
                 rotation = 90f
                 elevation = dp(3).toFloat()
                 visibility = View.GONE
             }
-            frame.addView(bottom, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
+            floating.addView(bottom, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
                 marginEnd = dp(10); bottomMargin = dp(10)
             })
             fun updateBottom() {
-                val show = content.height - scroll.height - scroll.scrollY > dp(72)
+                val show = owner.window.hasNewer || content.height - scroll.height - scroll.scrollY > dp(72)
                 if (show && bottom.visibility != View.VISIBLE) bottom.appear()
                 bottom.visibility = if (show) View.VISIBLE else View.GONE
             }
-            scroll.setOnScrollChangeListener { _, _, _, _, _ -> updateBottom() }
+            val loadEarlier = Runnable {
+                if (root === content && scroll.scrollY <= dp(160)) extendMessages(content, older = true)
+            }
+            val loadLater = Runnable {
+                if (root === content && content.height - scroll.height - scroll.scrollY <= dp(160))
+                    extendMessages(content, older = false)
+            }
+            scroll.setOnScrollChangeListener { _, _, y, _, oldY ->
+                updateBottom()
+                if (owner.window.hasNewer && y > oldY && content.height - scroll.height - y <= dp(160)) {
+                    scroll.removeCallbacks(loadLater)
+                    scroll.postDelayed(loadLater, 80)
+                }
+                if (owner.window.hasOlder && y < oldY && y <= dp(160)) {
+                    scroll.removeCallbacks(loadEarlier)
+                    scroll.postDelayed(loadEarlier, 80)
+                }
+            }
             content.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateBottom() }
             outer.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
         } else if (add != null) {
-            content.setPadding(0, 0, 0, dp(92))
+            if (dialogList == null) content.setPadding(0, 0, 0, dp(92))
             val frame = FrameLayout(this)
-            frame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+            frame.addView(dialogList ?: scroll, FrameLayout.LayoutParams(-1, -1))
             frame.addView(iconButton("add", add.first.removePrefix("＋").trim(), Color.WHITE, BLUE, add.second).apply {
                 elevation = dp(5).toFloat()
             }, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.BOTTOM or Gravity.END).apply {
@@ -472,31 +634,65 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private fun chatKindLabel(chat: JSONObject) = when (chat.optString("type")) {
         "private" -> "שיחה פרטית"; "group", "supergroup" -> "קבוצה"; "channel" -> "ערוץ"; else -> "צ'אט"
     }
-    private fun listRow(title: String, sub: String, id: Long, time: String? = null, status: TextView? = null,
-                        action: () -> Unit, more: () -> Unit): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        val row = LinearLayout(this@MainActivity).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(70)
-            setPaddingRelative(dp(11), dp(7), dp(4), dp(7)); background = touch(SURFACE, 0)
-            addView(avatar(title, id))
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL; setPaddingRelative(dp(10), 0, dp(4), 0)
+    // Same dialog geometry for bots and chats. Rebind every mutable field when recycled.
+    private inner class DialogRow(status: TextView? = null) : LinearLayout(this@MainActivity) {
+        private val badge = avatar("", 0)
+        private val name = tv("", 17f, INK, true)
+        private val clock = tv("", 12f, MUTED)
+        private val summary = tv("", 15f, MUTED)
+        private val more = iconButton("more", "", MUTED) {}
+        private val row = LinearLayout(this@MainActivity)
+
+        init {
+            orientation = VERTICAL
+            row.apply {
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(70)
+                setPaddingRelative(dp(11), dp(7), dp(4), dp(7))
+                background = touch(SURFACE, 0)
+                addView(badge)
                 addView(LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    addView(tv(title, 17f, INK, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END },
-                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                    if (!time.isNullOrEmpty()) addView(tv(time, 12f, MUTED).apply { textDirection = View.TEXT_DIRECTION_LTR })
-                })
-                addView(tv(sub, 15f, MUTED).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
-                status?.let { it.setPadding(dp(4), 0, dp(4), 0); addView(it) }
-            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(iconButton("more", "אפשרויות עבור $title", MUTED, action = more))
-            setOnClickListener { action() }; setOnLongClickListener { more(); true }
+                    orientation = VERTICAL
+                    setPaddingRelative(dp(10), 0, dp(4), 0)
+                    addView(LinearLayout(this@MainActivity).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        name.maxLines = 1
+                        name.ellipsize = TextUtils.TruncateAt.END
+                        addView(name, LayoutParams(0, -2, 1f))
+                        clock.textDirection = View.TEXT_DIRECTION_LTR
+                        addView(clock)
+                    })
+                    summary.maxLines = 1
+                    summary.ellipsize = TextUtils.TruncateAt.END
+                    addView(summary)
+                    status?.let { it.setPadding(dp(4), 0, dp(4), 0); addView(it) }
+                }, LayoutParams(0, -2, 1f))
+                addView(more)
+            }
+            addView(row)
+            addView(View(this@MainActivity).apply { setBackgroundColor(LINE) },
+                LayoutParams(-1, 1).apply { marginStart = dp(77) })
         }
-        addView(row)
-        addView(View(this@MainActivity).apply { setBackgroundColor(LINE) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply { marginStart = dp(77) })
+
+        fun open() = row.performClick()
+
+        fun bind(title: String, sub: String, id: Long, time: String? = null,
+                 action: () -> Unit, options: () -> Unit) {
+            tag = id
+            name.text = title
+            summary.text = sub
+            clock.text = time.orEmpty()
+            clock.visibility = if (time.isNullOrEmpty()) GONE else VISIBLE
+            badge.text = initials(title)
+            badge.background = avatarGradient(id)
+            more.contentDescription = "אפשרויות עבור $title"
+            more.tooltipText = more.contentDescription
+            more.setOnClickListener { options() }
+            row.setOnClickListener { action() }
+            row.setOnLongClickListener { options(); true }
+        }
     }
+
     private fun toast(msg: String) = post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
     private fun api(bot: JSONObject) = updates.api(bot)
     private fun bgTask(work: () -> String?) {
@@ -566,7 +762,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             label == "קובץ" -> R.drawable.tg_msg_input_attach2
             label == "הוסף בוט" -> R.drawable.tg_outline_add_account
             label == "מידע על הבוט" -> R.drawable.tg_settings_account
-            label.startsWith("שרת עדכונים") -> R.drawable.tg_settings_privacy
+            label == "הרשאות הבוט" || label.startsWith("שרת עדכונים") -> R.drawable.tg_settings_privacy
             label.startsWith("שמירת היסטוריה") -> R.drawable.tg_settings_data
             label.startsWith("פקודות") -> R.drawable.tg_settings_chat
             else -> null
@@ -629,6 +825,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     // ---------- bots screen ----------
     private fun showBots() {
+        deviceState = null
+        listPosition = null
         currentBot = null; currentChat = null; activeComposer = null; localSearchView = null
         draft = Composer("", 0); activeInput = null
         val content = screen("BotDeck", actions = listOf("＋ הוסף בוט" to { addBotDialog() }), subtitle = "הבוטים שלי")
@@ -645,9 +843,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             val locked = bot.optBoolean("credentials_unavailable")
             val handle = bot.optString("username").takeIf { it.isNotBlank() }?.let { "@$it  ·  " }.orEmpty()
             val sub = if (locked) "הטוקן לא זמין · חבר מחדש" else "$handle${chats.size} צ׳אטים"
-            content.addView(listRow(title, sub, bot.optLong("id"),
-                status = if (locked) null else connectionLabel(bot),
-                action = { if (locked) addBotDialog() else showChats(bot) }, more = { botActions(bot) }))
+            content.addView(DialogRow(if (locked) null else connectionLabel(bot)).apply {
+                bind(title, sub, bot.optLong("id"),
+                    action = { if (locked) addBotDialog() else showChats(bot) }, options = { botActions(bot) })
+            })
         }
         if (bots.isNotEmpty()) content.addView(tv("טיפ: כדי שצ'אט יופיע, שלח הודעה לבוט או הוסף אותו לקבוצה. אפשר גם להוסיף צ'אט ידנית לפי מזהה או שם משתמש.", 13f, MUTED)
             .apply { setPadding(dp(20), dp(12), dp(20), dp(4)) })
@@ -663,9 +862,11 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
             bgTask {
                 val me = app.client(token).callObj("getMe")
+                val previous = store.credentialRevision(me.getLong("id"))
                 val bot = try { store.saveBot(me, token) } catch (_: Exception) {
                     throw ApiException("המכשיר לא הצליח לשמור את הטוקן בצורה מוצפנת")
                 }
+                previous?.let { runCatching { app.schedules.forget(it) } }
                 updates.startPolling(bot)
                 post { if (currentChat == null) showBots() }
                 "הבוט @${me.optString("username")} חובר ✅"
@@ -675,14 +876,27 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     // ---------- chats screen ----------
     private fun showChats(bot: JSONObject) {
+        deviceState = null
+        if (!store.isCurrent(bot)) { showBots(); return }
+        // During recreation currentBot is not attached yet. onCreate already checked the revision.
+        if (currentBot != null && currentBot?.optString("credential_revision") != bot.optString("credential_revision")) {
+            listPosition = null
+        } else captureList()
         activeComposer = null
         currentBot = bot; currentChat = null; localSearchView = null
         draft = Composer("", 0); activeInput = null
-        val content = screen(bot.optString("name"), back = { showBots() },
+        val adapter = DialogAdapter(bot)
+        val content = screen(bot.optString("name"), back = { showBots() }, dialogList = adapter.list,
             actions = listOf("＋ הוסף צ'אט" to { addChatDialog(bot) }, "ניהול הבוט" to { botActions(bot) }),
             subtitle = bot.optString("username").takeIf { it.isNotBlank() }?.let { "@$it" } ?: "הצ׳אטים שלי", avatarId = bot.optLong("id"), onIdentity = {
                 menu("החלפת בוט", store.bots().map { other ->
-                    "${other.optString("name")} · @${other.optString("username")}" to {
+                    val label = buildList {
+                        add(other.optString("name").ifBlank { "בוט" })
+                        other.optString("username").takeIf { it.isNotBlank() }?.let { add("@$it") }
+                        if (other.optLong("id") == bot.optLong("id")) add("הבוט הפעיל")
+                        if (other.optBoolean("credentials_unavailable")) add("נדרש חיבור מחדש")
+                    }.joinToString(" · ")
+                    label to {
                         if (other.optBoolean("credentials_unavailable")) addBotDialog() else showChats(other)
                     }
                 } + ("הוסף בוט" to { addBotDialog() }))
@@ -694,45 +908,308 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             gravity = Gravity.CENTER_VERTICAL or Gravity.START
             leading(R.drawable.tg_outline_header_search, MUTED, 22)
             setPaddingRelative(dp(14), dp(6), dp(14), dp(6))
-            setOnClickListener { searchDialog(bot) }
+            setOnClickListener { openDeviceSearch(bot) }
         }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(12), dp(2), dp(12), dp(8)) })
-        val chats = store.chats(bot.optLong("id"))
-        if (chats.isEmpty()) content.addView(emptyState(R.drawable.tg_settings_chat, "אין צ׳אטים עדיין",
+        dialogs = adapter
+        if (adapter.count == 0) content.addView(emptyState(R.drawable.tg_settings_chat, "אין צ׳אטים עדיין",
             "שלחו הודעה לבוט @${bot.optString("username")} או הוסיפו אותו לקבוצה. בקבוצות הבוט מקבל עדכונים בהתאם להרשאות ולהגדרות הפרטיות שלו."))
-        chats.forEach { chat ->
-            val msgs = store.messages(bot.optLong("id"), chat.optLong("id"))
-            val last = msgs.lastOrNull()
-            val topic = last?.optLong("thread") ?: 0L
-            val sent = last?.optBoolean("outgoing") == true
-            val preview = (if (sent) "אתם: " else "") + (if (topic > 0) "‎#$topic · " else "") + (last?.optString("text")?.replace('\n', ' ')?.ifBlank { null } ?: chatKindLabel(chat))
-            content.addView(listRow(chatTitle(chat), preview, chat.optLong("id"),
-                last?.let { msgClock(it.optLong("date")) }, action = { showChat(bot, chat, threadId = topic) }, more = { chatActions(bot, chat) }))
+        adapter.list.adapter = adapter
+        adapter.restore()
+    }
+
+    // Telegram DialogsActivity: preserve the visible dialog and its relative top (docs/telegram).
+    private inner class DialogAdapter(private val bot: JSONObject) : BaseAdapter() {
+        private val botId = bot.getLong("id")
+        // Legacy or malformed records must not create duplicate stable IDs.
+        private fun readDialogs() = store.chats(botId).filter { it.optLong("id") != 0L }.distinctBy { it.optLong("id") }
+        private var chats = readDialogs()
+        private var scrolling = false
+        private var pendingRefresh = false
+        private val previews = android.util.LruCache<Long, Store.ChatPreview>(64)
+        val list = ListView(this@MainActivity).apply {
+            divider = null
+            setBackgroundColor(SURFACE)
+            setPadding(0, 0, 0, dp(92))
+            clipToPadding = false
+            isSaveEnabled = false
+            itemsCanFocus = true
+            setOnScrollListener(object : AbsListView.OnScrollListener {
+                override fun onScroll(view: AbsListView, first: Int, visible: Int, total: Int) = Unit
+                override fun onScrollStateChanged(view: AbsListView, scrollState: Int) {
+                    scrolling = scrollState != AbsListView.OnScrollListener.SCROLL_STATE_IDLE
+                    if (!scrolling && pendingRefresh && dialogs === this@DialogAdapter) refresh()
+                }
+            })
+            // In keyboard mode ListView skips disabled headers when restoring position zero.
+            setOnItemClickListener { _, row, index, _ ->
+                if (dialogs !== this@DialogAdapter) return@setOnItemClickListener
+                if (index == 0) openDeviceSearch(bot)
+                else (row as? DialogRow)?.open()
+            }
+        }
+
+        override fun getCount() = chats.size
+        override fun getItem(position: Int) = chats[position]
+        override fun getItemId(position: Int) = getItem(position).getLong("id")
+        override fun hasStableIds() = true
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val chat = getItem(position)
+            val id = getItemId(position)
+            val last = store.chatPreview(botId, id, previews.get(id))
+            if (last == null) previews.remove(id) else previews.put(id, last)
+            val topic = last?.thread ?: 0L
+            val preview = (if (last?.outgoing == true) "אתם: " else "") +
+                (if (topic > 0) "‎#$topic · " else "") +
+                (last?.text?.ifBlank { null } ?: chatKindLabel(chat))
+            val row = convertView as? DialogRow ?: DialogRow()
+            row.bind(chatTitle(chat), preview, id, last?.let { msgClock(it.date) },
+                action = { if (dialogs === this) showChat(bot, chat, threadId = topic) },
+                options = { if (dialogs === this) chatActions(bot, chat) })
+            return row
+        }
+
+        fun restore() {
+            val anchor = listPosition ?: return
+            val index = chats.indexOfFirst { it.optLong("id") == anchor.id }
+            val target = if (index >= 0) index + list.headerViewsCount else anchor.index.coerceIn(0, count)
+            list.setSelectionFromTop(target, anchor.offset)
+        }
+
+        fun refresh() {
+            if (!store.isCurrent(bot)) { showBots(); return }
+            // Calling setSelectionFromTop mid-fling would stop the user's scroll.
+            pendingRefresh = scrolling
+            if (pendingRefresh) return
+            val updated = readDialogs()
+            if (updated.isEmpty() != chats.isEmpty()) { showChats(bot); return }
+            captureList()
+            chats = updated
+            notifyDataSetChanged()
+            restore()
         }
     }
 
-    private fun searchDialog(bot: JSONObject) {
-        val input = input("שם צ׳אט, טקסט או כיתוב").apply {
-            leading(R.drawable.tg_outline_header_search, MUTED, 22)
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            textDirection = View.TEXT_DIRECTION_FIRST_STRONG_RTL
-            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+    private fun backFromChat(bot: JSONObject) {
+        if (!store.isCurrent(bot)) showBots()
+        else if (deviceState?.belongsTo(bot) == true) openDeviceSearch(bot)
+        else showChats(bot)
+    }
+
+    private fun openDeviceSearch(bot: JSONObject) {
+        banRequest = null
+        adminRequest = null
+        permissionSheet?.dismiss()
+        closeMedia()
+        if (!store.isCurrent(bot)) { showBots(); return }
+        val previous = deviceState?.takeIf { it.belongsTo(bot) }
+        captureList()
+        root = null
+        connectionLabels.clear()
+        dialogs = null
+        currentBot = bot
+        currentChat = null
+        activeComposer = null
+        activeInput = null
+        localSearchView = null
+        draft = Composer("", 0)
+        val state = previous ?: DeviceSearchState(bot.getLong("id"), bot.getString("credential_revision"))
+        deviceState = state
+        val panel = DeviceSearchPanel(bot, state)
+        devicePanel = panel
+        panel.open(previous == null)
+    }
+
+    // Adapted from Telegram Android DialogsActivity search expansion, text changes and
+    // selection (GPLv2 or later, Nikolai Kudashov and contributors). See docs/telegram.
+    private inner class DeviceSearchPanel(val bot: JSONObject, val state: DeviceSearchState) {
+        private val keyboard = getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        private var pending: java.util.concurrent.Future<*>? = null
+        private var generation = 0
+        private var hits = emptyList<LocalHit>()
+        private val performSearch = Runnable { search() }
+        private val query = input("שם צ׳אט, טקסט או כיתוב").apply {
+            setSingleLine(true)
+            isSaveEnabled = false
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH or
+                android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            contentDescription = "חיפוש במכשיר"
+            background = bg(BG, 24)
+            setPaddingRelative(dp(14), dp(8), dp(14), dp(8))
+            setText(state.query)
+            setSelection(state.cursor.coerceIn(0, length()))
         }
-        val note = tv("החיפוש נעשה במכשיר בלבד, בצ׳אטים שברשימה ובהודעות השמורות של הבוט הזה. עד 100 תוצאות.", 14f, MUTED)
-        dialog("חיפוש מקומי", form(note, input), "חיפוש") {
-            val query = input.text.toString()
-            if (searchKey(query).isEmpty()) throw ApiException("יש להזין טקסט לחיפוש")
-            bgTask {
-                val hits = store.search(bot, query)
-                post {
-                    if (currentBot !== bot || currentChat != null || !store.isCurrent(bot)) return@post
-                    if (hits.isEmpty()) toast("לא נמצאו תוצאות במכשיר")
-                    else menu("תוצאות במכשיר", hits.map { hit -> hit.label to {
-                        showChat(bot, hit.chat, threadId = hit.threadId, fromSearch = LocalSearchView(hit.messageId))
-                    } })
+        private val clear = iconButton("close", "ניקוי החיפוש", MUTED) {
+            query.text.clear()
+            query.requestFocus()
+            keyboard?.showSoftInput(query, 0)
+        }
+        private val status = tv("", 14f, MUTED).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPaddingRelative(dp(16), dp(8), dp(16), dp(8))
+        }
+        private val rows = object : BaseAdapter() {
+            override fun getCount() = hits.size
+            override fun getItem(position: Int) = hits[position].label
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+                (convertView as? SearchRow ?: SearchRow()).apply { bind(hits[position], state.selected) }
+        }
+        private val list = ListView(this@MainActivity).apply {
+            contentDescription = "תוצאות החיפוש במכשיר"
+            divider = android.graphics.drawable.ColorDrawable(LINE)
+            dividerHeight = 1
+            adapter = rows
+            isSaveEnabled = false
+            setOnItemClickListener { _, row, index, _ ->
+                val hit = hits.getOrNull(index) ?: return@setOnItemClickListener
+                if (devicePanel !== this@DeviceSearchPanel || hit.key != row?.tag) return@setOnItemClickListener
+                val chat = store.resolveHit(bot, hit.key, state.query)
+                if (chat == null) {
+                    toast("התוצאה כבר אינה זמינה במכשיר")
+                    refresh()
+                } else {
+                    capture()
+                    state.selected = hit.key
+                    showChat(bot, chat, threadId = hit.threadId, fromSearch = LocalSearchView(hit.messageId))
                 }
-                null
             }
+        }
+
+        fun open(initial: Boolean) {
+            val bar = LinearLayout(this@MainActivity).apply {
+                setBackgroundColor(BAR)
+                minimumHeight = dp(56)
+                gravity = Gravity.CENTER_VERTICAL
+                addView(iconButton("back", "סגירת החיפוש", INK) { showChats(bot) })
+                addView(query, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(clear)
+            }
+            setContentView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
+                textDirection = View.TEXT_DIRECTION_FIRST_STRONG_RTL
+                setBackgroundColor(SURFACE)
+                addView(bar)
+                addView(status, LinearLayout.LayoutParams(-1, -2))
+                addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+            })
+            query.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    if (devicePanel !== this@DeviceSearchPanel) return
+                    state.change(s.toString())
+                    hits = emptyList()
+                    rows.notifyDataSetChanged()
+                    refresh(debounce = true)
+                }
+            })
+            query.setOnEditorActionListener { _, action, _ ->
+                if (action != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) false else {
+                    keyboard?.hideSoftInputFromWindow(query.windowToken, 0)
+                    refresh()
+                    true
+                }
+            }
+            refresh()
+            if (initial) {
+                query.requestFocus()
+                query.post { if (devicePanel === this) keyboard?.showSoftInput(query, 0) }
+            }
+        }
+
+        fun capture() {
+            state.cursor = query.selectionStart.coerceAtLeast(0)
+            val first = list.getChildAt(0) ?: return
+            val key = first.tag as? ResultKey ?: return
+            if (hits.getOrNull(list.firstVisiblePosition)?.key != key) return
+            state.index = list.firstVisiblePosition
+            state.anchor = key
+            state.offset = first.top - list.paddingTop
+        }
+
+        fun refresh(debounce: Boolean = false) {
+            generation++
+            pending?.cancel(true)
+            ui.removeCallbacks(performSearch)
+            clear.visibility = if (state.query.isEmpty()) View.INVISIBLE else View.VISIBLE
+            if (searchKey(state.query).isEmpty()) {
+                status.text = "חיפוש מקומי בצ׳אטים שברשימה ובהודעות השמורות של ${bot.optString("name")}. עד 100 תוצאות."
+                return
+            }
+            if (hits.isEmpty()) status.text = "מחפש במכשיר…"
+            ui.postDelayed(performSearch, if (debounce) 180L else 0L)
+        }
+
+        private fun search() {
+            val request = generation
+            val text = state.query
+            pending = worker.submit {
+                val found = try { store.search(bot, text) } catch (_: Exception) { null }
+                if (Thread.currentThread().isInterrupted) return@submit
+                post {
+                    if (devicePanel !== this || request != generation) return@post
+                    if (!store.isCurrent(bot)) { showBots(); return@post }
+                    capture()
+                    hits = found.orEmpty()
+                    val start = state.restore(hits)
+                    rows.notifyDataSetChanged()
+                    status.text = when {
+                        found == null -> "החיפוש אינו זמין כרגע"
+                        hits.isEmpty() -> "לא נמצאו תוצאות במכשיר"
+                        hits.size == 100 -> "מוצגות 100 התוצאות הראשונות במכשיר"
+                        hits.size == 1 -> "תוצאה אחת במכשיר"
+                        else -> "${hits.size} תוצאות במכשיר"
+                    }
+                    if (hits.isNotEmpty()) list.setSelectionFromTop(start, state.offset)
+                }
+            }
+        }
+
+        fun dispose() {
+            ui.removeCallbacks(performSearch)
+            pending?.cancel(true)
+            worker.shutdownNow()
+            keyboard?.hideSoftInputFromWindow(query.windowToken, 0)
+        }
+    }
+
+    private inner class SearchRow : LinearLayout(this@MainActivity) {
+        private val badge = avatar("", 0)
+        private val name = tv("", 17f, INK, true)
+        private val preview = tv("", 15f, MUTED)
+
+        init {
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(72)
+            setPaddingRelative(dp(11), dp(7), dp(12), dp(7))
+            addView(badge)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = VERTICAL
+                setPaddingRelative(dp(10), 0, 0, 0)
+                name.maxLines = 1
+                name.ellipsize = TextUtils.TruncateAt.MIDDLE
+                preview.maxLines = 2
+                preview.ellipsize = TextUtils.TruncateAt.END
+                addView(name)
+                addView(preview)
+            }, LayoutParams(0, -2, 1f))
+        }
+
+        fun bind(hit: LocalHit, selected: ResultKey?) {
+            tag = hit.key
+            val chosen = hit.key == selected
+            isActivated = chosen
+            background = touch(if (chosen) color("#DCEFFF", "#27435B") else SURFACE, 0)
+            badge.text = initials(chatTitle(hit.chat))
+            badge.background = avatarGradient(hit.key.chatId)
+            name.text = hit.title
+            name.setTextColor(if (chosen) TEAL else INK)
+            preview.text = if (hit.messageId == null) "צ׳אט" else hit.preview
+            contentDescription = if (chosen) "התוצאה שנפתחה · ${hit.label}" else hit.label
         }
     }
 
@@ -770,19 +1247,29 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
     private fun msgClock(sec: Long): String = if (sec <= 0) "" else SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(sec * 1000))
+    private fun readingPosition(content: LinearLayout): ReadingPosition? {
+        val scroll = content.parent as? ScrollView ?: return null
+        if (scroll.height <= 0) return null
+        val remaining = content.height - scroll.height - scroll.scrollY
+        // Preserve an explicit search hit even when close to the last message.
+        if (!draft.window.hasNewer && (remaining <= 0 || (localSearchView?.messageId == null && remaining <= dp(72)))) {
+            return ReadingPosition.BOTTOM
+        }
+        return ReadingPosition.capture(content)
+    }
+
     private fun restoreChatPosition(bot: JSONObject, chat: JSONObject) {
-        val before = root?.parent as? ScrollView
-        val y = before?.scrollY ?: 0
-        val reading = before != null && (root?.height ?: 0) - before.height - y > dp(72)
-        // A composer change should not replay the jump to the original search result.
-        showChat(bot, chat, resumeScrollAt = if (reading) y else Int.MAX_VALUE)
+        // A reply or edit on a search hit must reveal the composer at that hit.
+        draft.inChatSearch = null
+        showChat(bot, chat, resumeAt = root?.let(::readingPosition))
     }
 
     private fun startReply(bot: JSONObject, chat: JSONObject, message: JSONObject) {
         draft.reply = message
         draft.edit = null
         restoreChatPosition(bot, chat)
-        activeInput?.requestFocus()
+        draft.writing.focus = true
+        (activeInput as? ComposerField)?.takeIf { it.isEnabled }?.restorePosition()
     }
 
     private fun chooseQuote(bot: JSONObject, chat: JSONObject, m: JSONObject) {
@@ -801,16 +1288,78 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
-    private fun revealMessage(content: LinearLayout, id: Long) {
+    // Adapted from Telegram Android ChatActivity.onPageDownClicked / returnToMessageId.
+    // Keep the direct jump to the newest local message as a separate accessible action.
+    private fun showReturnButton(content: LinearLayout) {
+        val frame = content.parent.parent as FrameLayout
+        val button = frame.findViewWithTag<View>(RETURN_BUTTON) ?: return
+        val id = draft.returnMessageId
+        if (id == null) {
+            button.visibility = View.GONE
+        } else if (button.visibility != View.VISIBLE) {
+            button.visibility = View.VISIBLE
+            button.appear()
+        }
+    }
+
+    private fun restoreWindow(content: LinearLayout, position: ReadingPosition) {
         if (root !== content) return
-        val target = if (id > 0) content.findViewWithTag<View>(id) else null
+        val bot = currentBot ?: return
+        val chat = currentChat ?: return
+        if (!store.isCurrent(bot)) return
+        if (position == ReadingPosition.BOTTOM && draft.window.hasNewer) {
+            renderMessages(bot, chat, content, false, jumpId = 0L)
+        } else if (position.id != null && draft.window.hasNewer) {
+            renderMessages(bot, chat, content, false, jumpId = position.id)
+        } else position.id?.let { messageView(content, it) }
+        androidx.core.view.OneShotPreDrawListener.add(content) {
+            if (root === content && draft.inChatSearch?.selectedId == null)
+                (content.parent as ScrollView).scrollTo(0, position.resolve(content))
+        }
+        content.invalidate()
+    }
+
+    private fun extendMessages(content: LinearLayout, older: Boolean) {
+        if (root !== content || !(if (older) draft.window.hasOlder else draft.window.hasNewer)) return
+        val bot = currentBot ?: return
+        val chat = currentChat ?: return
+        if (!store.isCurrent(bot)) return
+        renderMessages(bot, chat, content, false, ReadingPosition.capture(content), prepend = older, append = !older)
+    }
+
+    private fun messageView(content: LinearLayout, id: Long): View? {
+        if (root !== content || id <= 0) return null
+        content.findViewWithTag<View>(id)?.let { return it }
+        if (!draft.window.hasOlder && !draft.window.hasNewer) return null
+        val bot = currentBot ?: return null
+        val chat = currentChat ?: return null
+        if (!store.isCurrent(bot)) return null
+        renderMessages(bot, chat, content, false, jumpId = id)
+        return content.findViewWithTag(id)
+    }
+
+    private fun revealMessage(content: LinearLayout, id: Long, fromId: Long = 0) {
+        if (root !== content) return
+        val target = messageView(content, id)
         if (target == null) {
             toast("הודעת המקור אינה שמורה במכשיר בשיחה ובנושא האלה. לבוט אין גישה להיסטוריה המלאה.")
             return
         }
         val scroll = content.parent as ScrollView
-        val inset = ((scroll.height - target.height) / 2).coerceAtLeast(dp(8))
-        scroll.smoothScrollTo(0, (target.top - inset).coerceAtLeast(0))
+        if (fromId > 0 && fromId != id) {
+            draft.returnMessageId = fromId
+            showReturnButton(content)
+        }
+        if (target.height == 0 || content.isLayoutRequested) {
+            androidx.core.view.OneShotPreDrawListener.add(scroll) {
+                if (root === content && target.parent === content) {
+                    scroll.scrollTo(0, (target.top - (scroll.height - target.height).coerceAtLeast(0) / 2).coerceAtLeast(0))
+                }
+            }
+        } else {
+            val inset = ((scroll.height - target.height) / 2).coerceAtLeast(dp(8))
+            scroll.smoothScrollTo(0, (target.top - inset).coerceAtLeast(0))
+        }
         val tint = bg(0x55229AF0, 16)
         target.foreground = tint
         target.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
@@ -818,16 +1367,24 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private fun renderMessages(bot: JSONObject, chat: JSONObject, content: LinearLayout,
-                               scrollToEnd: Boolean, resumeScrollAt: Int? = null) {
+                               scrollToEnd: Boolean, resumeAt: ReadingPosition? = null,
+                               jumpId: Long? = null, prepend: Boolean = false, append: Boolean = false) {
         val focusId = localSearchView?.messageId
         var match: View? = null
         val scroll = content.parent as ScrollView
-        val previousY = scroll.scrollY
-        val nearEnd = content.height - scroll.height - previousY <= dp(72)
-        content.removeAllViews()
-        val msgs = store.messages(bot.optLong("id"), chat.optLong("id"))
+        val position = resumeAt ?: if (!scrollToEnd) readingPosition(content) else null
+        val priorHeight = content.height
+        val rows = MessageRows(content)
+        val all = store.messages(bot.optLong("id"), chat.optLong("id"))
             .filter { it.optLong("thread") == draft.threadId }
-        if (msgs.isEmpty()) content.addView(tv("עדיין אין הודעות", 14f, Color.WHITE).apply {
+        val destination = jumpId ?: focusId?.takeIf { scrollToEnd && position == null }
+        val msgs = draft.window.visible(all, prepend, append, destination, position?.id)
+        if (draft.window.hasOlder) rows.add(btn("הצגת הודעות קודמות", false) {
+            extendMessages(content, older = true)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        })
+        if (msgs.isEmpty()) rows.add(tv("עדיין אין הודעות", 14f, Color.WHITE).apply {
             background = bg(SERVICE, 14)
             setPadding(dp(14), dp(5), dp(14), dp(5))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -836,16 +1393,21 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         })
         var previousDay = ""
         val dayFmt = SimpleDateFormat("d MMMM yyyy", Locale.forLanguageTag("he"))
+        val timeFmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+        val days = msgs.map { m ->
+            val sec = m.optLong("date")
+            if (sec > 0) dayFmt.format(Date(sec * 1000)) else ""
+        }
         val width = (resources.displayMetrics.widthPixels * 0.78).toInt().coerceAtMost(dp(480))
         fun bubbleText() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         val group = chat.optString("type") in setOf("group", "supergroup")
-        val byId = msgs.filter { it.optLong("id") > 0 }.associateBy { it.optLong("id") }
+        val byId = all.filter { it.optLong("id") > 0 }.associateBy { it.optLong("id") }
         msgs.forEachIndexed { index, m ->
             val sec = m.optLong("date")
-            val day = if (sec > 0) dayFmt.format(Date(sec * 1000)) else ""
+            val day = days[index]
             if (day.isNotEmpty() && day != previousDay) {
                 previousDay = day
-                content.addView(tv(day, 13f, Color.WHITE, true).apply {
+                rows.add(rows.takeDate(day) ?: tv(day, 13f, Color.WHITE, true).apply {
                     background = bg(SERVICE, 14)
                     setPadding(dp(10), dp(3), dp(10), dp(4))
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -855,14 +1417,26 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
             val out = m.optBoolean("outgoing")
             val service = m.optBoolean("service") || m.optLong("id") <= 0
-            fun adjacent(other: JSONObject?): Boolean = !service && other != null &&
-                !other.optBoolean("service") && other.optLong("id") > 0 &&
-                other.optBoolean("outgoing") == out && other.optLong("from_id") == m.optLong("from_id") &&
-                sec > 0 && kotlin.math.abs(other.optLong("date") - sec) <= 300 &&
-                dayFmt.format(Date(other.optLong("date") * 1000)) == day
-            val above = adjacent(msgs.getOrNull(index - 1))
-            val below = adjacent(msgs.getOrNull(index + 1))
+            fun adjacent(neighbor: Int): Boolean {
+                val other = msgs.getOrNull(neighbor) ?: return false
+                return !service && !other.optBoolean("service") && other.optLong("id") > 0 &&
+                    other.optBoolean("outgoing") == out && other.optLong("from_id") == m.optLong("from_id") &&
+                    sec > 0 && kotlin.math.abs(other.optLong("date") - sec) <= 300 && days[neighbor] == day
+            }
+            val above = adjacent(index - 1)
+            val below = adjacent(index + 1)
+            val sourceId = if (m.optBoolean("external_reply")) 0L else m.optLong("reply_to")
+            val id = m.optLong("id")
+            val time = if (sec > 0) timeFmt.format(Date(sec * 1000)) else ""
+            val binding = BubbleBinding(m, byId[sourceId], above, below, focusId == id, width, time)
+            val existing = rows.takeCell(id, binding)
+            if (existing != null) {
+                if (id == focusId) match = existing
+                rows.add(existing)
+                return@forEachIndexed
+            }
             val bubble = ReplyCell(this).apply {
+                this.binding = binding
                 if (m.optLong("id") > 0) tag = m.optLong("id")
                 orientation = LinearLayout.VERTICAL
                 minimumWidth = dp(56)
@@ -877,7 +1451,6 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             if (group && !out && !service && !above) bubble.addView(tv(m.optString("from"), 14f, TEAL, true).apply {
                 maxWidth = width; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
             }, bubbleText())
-            val sourceId = if (m.optBoolean("external_reply")) 0L else m.optLong("reply_to")
             if (sourceId > 0 || m.has("quote") || m.optBoolean("external_reply")) {
                 val source = byId[sourceId]
                 val snippet = m.optString("quote").ifBlank { source?.optString("text").orEmpty() }
@@ -898,11 +1471,12 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                     compoundDrawablePadding = dp(7)
                     setPaddingRelative(dp(4), dp(3), dp(8), dp(3))
                     contentDescription = "מעבר להודעת המקור · $sender · $snippet"
-                    setOnClickListener { revealMessage(content, sourceId) }
+                    setOnClickListener { revealMessage(content, sourceId, m.optLong("id")) }
                     setOnLongClickListener { bubble.performLongClick() }
                 }, bubbleText())
             }
             val body = tv(m.optString("text"), if (service) 13f else 16f, if (service) Color.WHITE else INK).apply {
+                tag = ChatSearchPanel.BODY
                 maxWidth = width; textDirection = View.TEXT_DIRECTION_FIRST_STRONG_RTL; textAlignment = View.TEXT_ALIGNMENT_TEXT_START
             }
             bubble.addView(body, bubbleText())
@@ -920,7 +1494,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 })
             }
             if (!service) {
-                val clock = tv(msgClock(sec) + if (out) "  ✓" else "", 12f,
+                val clock = tv(time + if (out) "  ✓" else "", 12f,
                     if (out) color("#397437", "#D2E9FF") else MUTED).apply {
                     textDirection = View.TEXT_DIRECTION_LTR
                 }
@@ -955,81 +1529,228 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 bubble.isActivated = true
                 (bubble.background as? GradientDrawable)?.setStroke(dp(2), TEAL)
             }
-            content.addView(bubble)
+            rows.add(bubble)
         }
+        if (draft.window.hasNewer) rows.add(btn("הצגת הודעות מאוחרות יותר", false) {
+            extendMessages(content, older = false)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        })
+        rows.applyChanges()
+        draft.returnMessageId?.let { if (it !in byId) draft.returnMessageId = null }
+        showReturnButton(content)
+        if (jumpId != null) return // caller will position the new destination after layout
+        if (prepend || append) {
+            chatSearch?.onPageExtended()
+            androidx.core.view.OneShotPreDrawListener.add(scroll) {
+                if (root !== content || position == null) return@add
+                // A screen full of service events may have no stable Telegram ID.
+                val y = if (prepend && position.id == null && position != ReadingPosition.BOTTOM)
+                    position.fallbackY + (content.height - priorHeight) else position.resolve(content)
+                scroll.scrollTo(0, y.coerceAtLeast(0))
+            }
+            return
+        }
+        chatSearch?.refresh()
         scroll.post {
+            if (root !== content) return@post
             val target = match
-            if (resumeScrollAt != null) {
-                scroll.scrollTo(0, resumeScrollAt.coerceAtMost(content.height))
-            } else if (target != null && scrollToEnd) {
+            if (position != null) {
+                scroll.scrollTo(0, position.resolve(content))
+            } else if (target != null) {
                 scroll.scrollTo(0, (target.top - dp(16)).coerceAtLeast(0))
                 target.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
             } else {
-                if (focusId != null && target == null && scrollToEnd) toast("ההודעה כבר אינה שמורה במכשיר")
-                scroll.scrollTo(0, if (scrollToEnd || (focusId == null && nearEnd)) content.height else previousY)
+                if (focusId != null && scrollToEnd) toast("ההודעה כבר אינה שמורה במכשיר")
+                scroll.scrollTo(0, content.height)
             }
         }
     }
+
+    private var mediaSession: MediaSession? = null
+    private var mediaDialog: android.app.Dialog? = null
+    private var downloadStatus: TextView? = null
+
+    private fun closeMedia() {
+        mediaSession?.close()
+        mediaSession = null
+        mediaDialog?.dismiss()
+        mediaDialog = null
+        downloadStatus = null
+    }
+
     private fun openMedia(bot: JSONObject, chat: JSONObject, message: JSONObject, media: JSONObject) {
-        val owner = draft
-        val photo = media.optBoolean("photo")
+        if (draft.revision != bot.optString("credential_revision") || draft.chatId != chat.optLong("id") ||
+            draft.threadId != message.optLong("thread")) return
+        startMedia(MediaTarget(bot.getLong("id"), draft.scope, message.getLong("id"), media))
+    }
+
+    private fun startMedia(target: MediaTarget) {
+        val bot = currentBot ?: return
+        if (target.scope != draft.scope || target.botId != bot.optLong("id") || isFinishing || isDestroyed) return
+        closeMedia()
+        val session = MediaSession(target)
+        mediaSession = session
+        observeMedia(session)
+        session.start(app, bot)
+    }
+
+    private fun observeMedia(session: MediaSession) {
+        session.changed = { if (mediaSession === session && !isFinishing && !isDestroyed) showMedia(session) }
+        session.changed?.invoke()
+    }
+
+    private fun showMedia(session: MediaSession) {
+        val target = session.target
+        if (draft.scope != target.scope || currentBot?.optLong("id") != target.botId) return closeMedia()
+        val image = session.bitmap
+        val file = session.document
+        val error = session.failure
+        fun cancel() { if (mediaSession === session) closeMedia() }
+        if (image == null && file == null && error == null) {
+            val status = downloadStatus ?: tv("", 16f, INK).apply {
+                setPaddingRelative(dp(24), dp(8), dp(24), dp(12))
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+                downloadStatus = this
+                val title = menuTitle(if (target.photo) "הורדת תמונה" else "הורדת מסמך")
+                title.leading(R.drawable.tg_msg_download)
+                mediaDialog = AlertDialog.Builder(this@MainActivity).setCustomTitle(title).setView(this)
+                    .setNegativeButton("ביטול ההורדה") { _, _ -> cancel() }
+                    .setOnCancelListener { cancel() }.create().present(sheet = true)
+            }
+            fun number(n: Long) = String.format(Locale.US, "%,d", n)
+            status.text = when {
+                session.received == 0L -> "ממתין לנתוני הקובץ…"
+                session.expected > 0 -> "התקבלו ${number(session.received)} מתוך ${number(session.expected)} בתים"
+                else -> "התקבלו ${number(session.received)} בתים"
+            }
+            return
+        }
+        if (!target.available(store)) {
+            closeMedia()
+            toast("הקובץ כבר אינו זמין בהיסטוריה המקומית")
+            return
+        }
+        if (downloadStatus == null && mediaDialog?.isShowing == true) return
+        mediaDialog?.dismiss()
+        downloadStatus = null
+        if (image != null) {
+            showPhoto(session, image)
+            return
+        }
+        if (file != null && file.exists()) {
+            try {
+                val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.incoming", file)
+                val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, target.media.getString("mime"))
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                startActivity(Intent.createChooser(intent, "פתיחת מסמך"))
+                session.handedToViewer()
+                closeMedia()
+            } catch (_: Exception) {
+                closeMedia()
+                toast("לא נמצא יישום מתאים לפתיחת המסמך")
+            }
+            return
+        }
+        val explanation = (error ?: "פג תוקף הקובץ הזמני") +
+            if (target.photo) "" else "\nניסיון נוסף יאפשר פתיחה ביישום חיצוני שיקבל גישה לקובץ."
+        mediaDialog = AlertDialog.Builder(this).setCustomTitle(menuTitle("לא ניתן לפתוח את הקובץ"))
+            .setMessage(explanation).setNegativeButton("סגירה") { _, _ -> cancel() }
+            .setPositiveButton(if (target.photo) "ניסיון חוזר" else "הורדה ופתיחה") { _, _ ->
+                if (session === mediaSession) startMedia(target)
+            }.setOnCancelListener { cancel() }.create().present()
+    }
+
+    private fun showPhoto(session: MediaSession, bitmap: Bitmap) {
+        val viewer = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        viewer.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        val percent = tv("", 16f, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        lateinit var photo: ZoomPhoto
+        fun zoomButton(symbol: String, step: Float) = btn(symbol, false) {
+            photo.zoomTo(session.zoom.scale + step)
+        }.apply {
+            // Fixed 48dp controls need room for the glyph even at 200% font scale.
+            setPadding(0, 0, 0, 0)
+            gravity = Gravity.CENTER
+            isSingleLine = true
+            includeFontPadding = false
+        }
+        val smaller = zoomButton("−", -0.5f)
+        val larger = zoomButton("+", 0.5f)
+        smaller.contentDescription = "הקטנת התמונה"
+        larger.contentDescription = "הגדלת התמונה"
+        fun update(scale: Float) {
+            val value = Math.round(scale * 100)
+            percent.text = "$value%"
+            percent.contentDescription = "גודל התמונה $value אחוזים"
+            smaller.isEnabled = scale > 1f
+            larger.isEnabled = scale < 3f
+            smaller.alpha = if (smaller.isEnabled) 1f else .5f
+            larger.alpha = if (larger.isEnabled) 1f else .5f
+        }
+        photo = ZoomPhoto(this, bitmap, session.zoom, ::update) { viewer.cancel() }
+        update(session.zoom.scale)
+        viewer.setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setBackgroundColor(Color.BLACK)
+            addView(LinearLayout(this@MainActivity).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(iconButton("close", "סגירת התמונה", Color.WHITE) { viewer.cancel() })
+                addView(percent, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(smaller, LinearLayout.LayoutParams(dp(48), dp(48)))
+                addView(larger, LinearLayout.LayoutParams(dp(48), dp(48)))
+            })
+            // Clip the translated photo below the fixed, accessible controls.
+            addView(FrameLayout(this@MainActivity).apply { addView(photo, FrameLayout.LayoutParams(-1, -1)) },
+                LinearLayout.LayoutParams(-1, 0, 1f))
+        })
+        viewer.setOnCancelListener { if (mediaSession === session) closeMedia() }
+        mediaDialog = viewer
+        viewer.show()
+    }
+
+    private fun chooseTopic(bot: JSONObject, chat: JSONObject, includeSchedules: Boolean = false,
+                            select: (Long, String) -> Unit) {
         val botId = bot.getLong("id")
         val chatId = chat.getLong("id")
-        fun available() = store.isCurrent(bot) && store.messages(botId, chatId).any {
-            it.optLong("id") == message.optLong("id") &&
-                it.optJSONObject("media")?.optString("file_id") == media.optString("file_id")
+        val owner = draft
+        fun show(scheduled: Set<Long>) {
+            val labels = topicLabels(store.messages(botId, chatId)).toMutableMap()
+            for (id in scheduled) labels.putIfAbsent(id, "נושא ‎#$id · תזמון במכשיר")
+            val title = if (scheduled.isEmpty()) "נושאים מהודעות שנשמרו במכשיר" else "נושאים מהודעות ומתזמונים במכשיר"
+            menu(title, labels.map { (id, label) -> label to {
+                if (owner === draft && store.isCurrent(bot)) select(id, label)
+            } })
         }
+        // Forward/copy targets must still come only from local messages.
+        if (!includeSchedules || !ScheduleQueue.exists(app)) return show(emptySet())
         bgTask {
-            if (!available()) throw ApiException("הקובץ כבר אינו זמין בהיסטוריה המקומית")
-            val file = app.mediaCache.fetch(botId, api(bot), media)
-            val bitmap = if (photo) try {
-                val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                android.graphics.BitmapFactory.decodeFile(file.path, options)
-                if (options.outWidth <= 0 || options.outHeight <= 0) throw ApiException("תמונה לא תקינה")
-                options.inJustDecodeBounds = false
-                while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize.coerceAtLeast(1) > 1600)
-                    options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
-                android.graphics.BitmapFactory.decodeFile(file.path, options) ?: throw ApiException("לא ניתן לפתוח את התמונה")
-            } finally { file.delete() } else null
-            if (!available()) { file.delete(); return@bgTask null }
-            val handler = Handler(Looper.getMainLooper())
-            if (!photo) handler.postDelayed({ file.delete() }, MEDIA_TTL)
+            val topics = try {
+                app.schedules.forumTopics(botId, owner.revision, chatId)
+            } catch (_: Exception) {
+                toast("לא ניתן לטעון נושאים מהתזמונים. מוצגים נושאים מההיסטוריה בלבד")
+                emptySet()
+            }
             post {
-                if (owner !== draft || !store.isCurrent(bot)) { file.delete(); return@post }
-                if (bitmap != null) {
-                    val view = ImageView(this).apply {
-                        adjustViewBounds = true
-                        contentDescription = "תמונה · ${message.optString("text")}"
-                        setImageBitmap(bitmap)
-                    }
-                    val dialog = AlertDialog.Builder(this).setView(view).setPositiveButton("סגירה", null).create()
-                    dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-                    dialog.present()
-                } else try {
-                    val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.incoming", file)
-                    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, media.getString("mime"))
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    startActivity(Intent.createChooser(intent, "פתיחת מסמך"))
-                } catch (_: Exception) {
-                    file.delete()
-                    toast("לא נמצא יישום מתאים לפתיחת המסמך")
-                }
+                if (currentBot === bot && currentChat === chat && owner === draft &&
+                    chatSearch == null && store.isCurrent(bot)) show(topics)
             }
             null
         }
     }
 
-    private fun chooseTopic(bot: JSONObject, chat: JSONObject, select: (Long, String) -> Unit) {
-        val labels = topicLabels(store.messages(bot.getLong("id"), chat.getLong("id")))
-        menu("נושאים מהודעות שנשמרו במכשיר", labels.map { (id, label) -> label to { select(id, label) } })
-    }
-
     private fun showChat(bot: JSONObject, chat: JSONObject, keepScroll: Boolean = false,
                          threadId: Long = 0, fromSearch: LocalSearchView? = null,
-                         resumeScrollAt: Int? = null) {
+                         resumeAt: ReadingPosition? = null) {
         val sameChat = currentBot?.optLong("id") == bot.optLong("id") && currentChat?.optLong("id") == chat.optLong("id")
         if (keepScroll && sameChat) { root?.let { renderMessages(bot, chat, it, false) }; return }
+        if (sameChat) rememberInput()
         if (!sameChat) {
+            captureList()
             draft = Composer(bot.getString("credential_revision"), chat.getLong("id"),
                 if (chat.isForum()) threadId else 0)
             localSearchView = null
@@ -1039,19 +1760,23 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             accessByChat.remove(accessKey(bot, chat))
         }
         currentBot = bot; currentChat = chat
-        val content = screen(chatTitle(chat), back = { showChats(bot) },
-            actions = listOf("רקע הצ'אט" to { if (!savingWallpaper) showWallpaperPicker(wallpaperChat(bot, chat)) },
+        val content = screen(chatTitle(chat), back = { backFromChat(bot) },
+            actions = listOf("חיפוש בשיחה" to {
+                if (currentBot === bot && currentChat === chat && chatSearch == null) {
+                    root?.let { enterChatSearch(bot, chat, it) }
+                }
+            }, "רקע הצ'אט" to { if (!savingWallpaper) showWallpaperPicker(wallpaperChat(bot, chat)) },
                 "פעולות צ'אט" to { chatActions(bot, chat) }), isChat = true,
             subtitle = chatKindLabel(chat), avatarId = chat.optLong("id"), onIdentity = { chatInfo(bot, chat) })
         refreshChatWallpaper(wallpaperChat(bot, chat))
-        renderMessages(bot, chat, content, true, resumeScrollAt)
+        renderMessages(bot, chat, content, true, resumeAt)
         // compose bar appended to outer layout
         val outer = content.parent.parent.parent as LinearLayout
         if (chat.isForum()) {
             val labels = topicLabels(store.messages(bot.getLong("id"), chat.getLong("id")))
             val label = labels[draft.threadId] ?: "נושא ‎#${draft.threadId}"
             val topics = btn("בחירת נושא · $label", false) {
-                chooseTopic(bot, chat) { id, _ ->
+                chooseTopic(bot, chat, includeSchedules = true) { id, _ ->
                     if (id != draft.threadId) {
                         fun switch() {
                             draft = Composer(bot.getString("credential_revision"), chat.getLong("id"), id)
@@ -1073,7 +1798,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         if (showingContext) outer.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setBackgroundColor(SURFACE)
             setPaddingRelative(dp(14), 0, dp(4), 0)
-            val reply = draft.reply
+            val reply = draft.reply.takeIf { draft.edit == null }
             val snippet = reply?.optJSONObject("selection")?.optString("quote") ?: reply?.optString("text")
             addView(tv(if (draft.edit != null) "עריכת הודעה" else "תגובה: ${snippet?.take(100)}", 14f, TEAL, true).apply {
                 minimumHeight = dp(48)
@@ -1082,7 +1807,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 leading(if (draft.edit == null) R.drawable.tg_menu_reply else R.drawable.tg_msg_edit)
                 setPaddingRelative(0, dp(6), dp(6), dp(6)); maxLines = 2; ellipsize = TextUtils.TruncateAt.END
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(iconButton("close", "בטל תשובה או עריכה", MUTED) { draft.reply = null; draft.edit = null; restoreChatPosition(bot, chat) })
+            addView(iconButton("close", "בטל תשובה או עריכה", MUTED) {
+                if (draft.edit != null) draft.edit = null else draft.reply = null
+                restoreChatPosition(bot, chat)
+            })
         })
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
@@ -1090,7 +1818,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             setPadding(dp(6), dp(5), dp(6), dp(6))
             gravity = Gravity.BOTTOM
         }
-        val textIn = input("כתוב הודעה…", multi = true).apply {
+        val field = ComposerField(this, draft)
+        val textIn = input("כתוב הודעה…", multi = true, field = field).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             minLines = 1; maxLines = 5; minimumHeight = dp(48)
             background = bg(color("#FFFFFF", "#212D3B"), 24)
@@ -1098,33 +1827,92 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             (layoutParams as LinearLayout.LayoutParams).apply { marginStart = dp(5); marginEnd = dp(5) }
             val owner = draft
             val edit = owner.edit
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            imeOptions = imeOptions or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             setText(if (edit == null) owner.text else owner.editText)
-            setSelection(length())
-            addTextChangedListener(object : android.text.TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                override fun afterTextChanged(value: android.text.Editable?) {
-                    if (edit == null) owner.text = value.toString() else owner.editText = value.toString()
-                }
-            })
         }
         activeInput = textIn
+        val mentions = mentionPanel(bot, chat, field, outer)
         val attach = iconButton("attach", "צרף או בחר אפשרות שליחה", INK, SURFACE) {
-            withAccess(bot, chat) { attachMenu(bot, chat, textIn, it) }
+            if (field === activeInput && app.pendingSend(field.owner) == null && pendingUpload == null) {
+                withAccess(bot, chat) {
+                    if (field === activeInput && app.pendingSend(field.owner) == null) attachMenu(bot, chat, field, it)
+                }
+            }
         }
         val send = iconButton(if (draft.edit == null) "send" else "save",
             if (draft.edit == null) "שלח" else "שמור עריכה", Color.WHITE, BLUE) { sendText(bot, chat, textIn) }
+        if (draft.edit == null) send.setOnLongClickListener {
+            if (field === activeInput) scheduledMessage(bot, chat)
+            true
+        }
         val notice = tv("", 14f, MUTED).apply { setPaddingRelative(dp(12), dp(12), dp(8), dp(12)) }
         val retry = btn("רענן", false) { loadComposerAccess(bot, chat, manual = true) }
         bar.addView(attach); bar.addView(textIn); bar.addView(send)
         bar.addView(notice, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bar.addView(retry)
-        outer.addView(bar)
+        val status = tv("", 14f, INK, true).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPaddingRelative(dp(16), dp(7), dp(16), dp(7))
+        }
+        val dismiss = iconButton("close", "הסתרת מצב השליחה", MUTED) {
+            field.owner.deliveryNotice = null
+            field.renderDelivery?.invoke()
+        }
+        val cancelUpload = iconButton("close", "ביטול שליחת הקובץ", MUTED) {
+            val attempt = app.pendingSend(field.owner) as? UploadAttempt
+            if (field === activeInput && attempt != null && attempt.cancel()) {
+                app.finishUpload(attempt, UploadResult("שליחת הקובץ בוטלה"))
+            }
+        }
+        val bytes = tv("", 13f, MUTED).apply { setPaddingRelative(dp(16), 0, dp(16), dp(6)) }
+        val banner = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(SURFACE)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(status)
+                addView(bytes)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(dismiss)
+            addView(cancelUpload)
+        }
+        outer.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(banner)
+            addView(bar)
+        })
+        app.takeExtraNotice(draft)?.let { draft.deliveryNotice = it }
+        app.takeUploadResult(draft)?.let(draft::recordUpload)
+        field.renderDelivery = {
+            val pending = app.pendingSend(field.owner)
+            val upload = pending as? UploadAttempt
+            val message = pending?.pending ?: field.owner.deliveryNotice
+            val count = upload?.bytesRead ?: 0
+            bytes.visibility = if (count > 0) View.VISIBLE else View.GONE
+            if (count > 0) bytes.text = "נקראו מהקובץ ${String.format(Locale.US, "%,d", count)} בתים"
+            cancelUpload.visibility = if (upload?.canCancel == true) View.VISIBLE else View.GONE
+            send.isEnabled = pending == null
+            attach.isEnabled = pending == null
+            send.alpha = if (pending == null) 1f else 0.45f
+            attach.alpha = send.alpha
+            dismiss.visibility = if (pending == null) View.VISIBLE else View.GONE
+            banner.visibility = if (message == null) View.GONE else View.VISIBLE
+            if (status.text.toString() != message.orEmpty()) status.text = message.orEmpty()
+        }
+        field.renderDelivery?.invoke()
+        var restored = false
         activeComposer = { access ->
             val canText = access.canSend(SendKind.TEXT)
             val anySend = SendKind.entries.any { it !in setOf(SendKind.REACTION, SendKind.VIDEO_NOTE) && access.canSend(it) }
             textIn.isEnabled = canText
+            mentions(access.supportsMentions())
             textIn.visibility = if (canText) View.VISIBLE else View.GONE
+            if (canText && !restored && draft.inChatSearch == null) {
+                restored = true
+                field.restorePosition()
+            }
             send.visibility = if (canText) View.VISIBLE else View.GONE
             attach.visibility = if (anySend && draft.edit == null) View.VISIBLE else View.GONE
             notice.text = when {
@@ -1139,68 +1927,609 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         val key = accessKey(bot, chat)
         activeComposer?.invoke(accessByChat[key] ?: ChatAccess(ChatKind.UNKNOWN))
-        loadComposerAccess(bot, chat)
+        if (draft.inChatSearch != null) enterChatSearch(bot, chat, content, restoring = true)
+        else loadComposerAccess(bot, chat)
+        draft.chosenFile?.let { confirmFile(bot, chat, draft, it) }
     }
 
-    private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null) {
-        val text = textIn.text.toString()
-        if (text.isBlank() && extra == null) return
+    private fun enterChatSearch(bot: JSONObject, chat: JSONObject, content: LinearLayout, restoring: Boolean = false) {
         val owner = draft
-        if (owner.sending || textIn !== activeInput) return
-        val edit = owner.edit
-        val reply = owner.reply
-        val params = if (edit == null) owner.parameters() else JSONObject()
-            .put("chat_id", owner.chatId).put("message_id", edit.getLong("id"))
-        params.put("text", text)
-        owner.parseMode?.let { params.put("parse_mode", it) }
-        extra?.keys()?.forEach { params.put(it, extra.opt(it)) }
-        owner.sending = true
+        if (!restoring) rememberInput()
+        val state = owner.inChatSearch ?: ChatSearchState(readingPosition(content)).also { owner.inChatSearch = it }
+        val scroll = content.parent as ScrollView
+        val frame = scroll.parent as FrameLayout
+        val outer = frame.parent as LinearLayout
+        val header = outer.getChildAt(0)
+        val floating = frame.findViewWithTag<View>("chat_side_controls")
+        val hidden = ((0 until outer.childCount).map { outer.getChildAt(it) } + floating)
+            .filter { it !== frame && it.visibility == View.VISIBLE }
+        hidden.forEach { it.visibility = View.GONE }
+        val title = if (chat.isForum()) "חיפוש בנושא הנוכחי" else "חיפוש בשיחה"
+        val query = input(title).apply {
+            setSingleLine(true)
+            isSaveEnabled = false
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH or
+                android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            contentDescription = title
+            background = bg(BG, 24)
+            setPaddingRelative(dp(14), dp(8), dp(14), dp(8))
+        }
+        val clear = iconButton("close", "ניקוי החיפוש", MUTED) {}
+        val bar = LinearLayout(this).apply {
+            setBackgroundColor(BAR)
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = header.minimumHeight
+            addView(iconButton("back", "סגירת החיפוש", INK) { chatSearch?.close() })
+            addView(query, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(clear)
+        }
+        val count = tv("", 15f, INK, true).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPaddingRelative(dp(14), dp(4), dp(6), dp(4))
+        }
+        val older = iconButton("back", "התאמה ישנה יותר", TEAL) {}.apply { rotation = -90f }
+        val newer = iconButton("back", "התאמה חדשה יותר", TEAL) {}.apply { rotation = 90f }
+        val controls = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(SURFACE)
+            minimumHeight = dp(48)
+            addView(count, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(older)
+            addView(newer)
+        }
+        outer.addView(bar, 0)
+        outer.addView(controls)
+        val keyboard = getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        val panel = ChatSearchPanel(store, bot.getLong("id"), owner, state, content, query, count, older, newer,
+            clear, { id -> messageView(content, id) }, { restoreWindow(content, it) }) {
+            chatSearch = null
+            if (!owner.position.focus) keyboard?.hideSoftInputFromWindow(query.windowToken, 0)
+            outer.removeView(controls)
+            outer.removeView(bar)
+            hidden.forEach { it.visibility = View.VISIBLE }
+            val field = activeInput as? ComposerField
+            if (field?.owner === owner && field.isEnabled) {
+                field.restorePosition()
+                field.cursorChanged?.invoke()
+            }
+            if (restoring && root === content) loadComposerAccess(bot, chat)
+        }
+        chatSearch = panel
+        panel.open()
+        query.requestFocus()
+        if (!restoring) query.post {
+            if (chatSearch === panel) keyboard?.showSoftInput(query, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private class MentionColor(color: Int) : android.text.style.ForegroundColorSpan(color), android.text.NoCopySpan
+
+    // Telegram Android's MentionsContainerView pattern: suggestions follow the cursor above the input.
+    private fun mentionPanel(bot: JSONObject, chat: JSONObject, field: ComposerField,
+                             outer: LinearLayout): (Boolean) -> Unit {
+        val owner = draft
+        val editing = owner.edit != null
+        val section = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(SURFACE)
+            visibility = View.GONE
+        }
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val note = tv("רשימה חלקית", 13f, MUTED)
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val list = ScrollView(this).apply { addView(rows) }
+        section.addView(header)
+        outer.addView(section)
+        var enabled = false
+        var generation = 0
+        var local: List<MentionTarget>? = null
+        var admins: List<MentionTarget>? = null
+        var loading = false
+        var loadingAdmins = false
+        var dismissed: MentionQuery? = null
+        fun active() = enabled && chatSearch == null && activeInput === field && owner === draft && !isDestroyed && !isFinishing
+        fun query() = if (active() && field.selectionStart == field.selectionEnd)
+            mentionQuery(field.text, field.selectionStart) else null
+        fun links() = if (editing) owner.editMentions else owner.mentions
+        fun saveLinks(values: List<MentionLink>) {
+            if (editing) owner.editMentions = values else owner.mentions = values
+        }
+        fun paintLinks() {
+            val text = field.text
+            text.getSpans(0, text.length, MentionColor::class.java).forEach { text.removeSpan(it) }
+            for (link in links()) if (link.end <= text.length) {
+                text.setSpan(MentionColor(TEAL), link.start, link.end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        fun reset() {
+            generation++
+            local = null
+            admins = null
+            loading = false
+            loadingAdmins = false
+            rows.removeAllViews()
+            section.removeView(list)
+            section.visibility = View.GONE
+        }
+        fun choose(target: MentionTarget, expected: MentionQuery) {
+            if (query() != expected || !store.isCurrent(bot)) return
+            val value = target.insertion
+            val text = field.text
+            val space = if (expected.end == text.length || !text[expected.end].isWhitespace()) " " else ""
+            text.replace(expected.start, expected.end, value + space)
+            if (target.username == null && text.toString().startsWith(value, expected.start)) {
+                saveLinks(links() + MentionLink(target.id, expected.start, value))
+                paintLinks()
+            }
+            field.setSelection((expected.start + value.length + 1).coerceAtMost(text.length))
+            field.requestFocus()
+            reset()
+        }
+        lateinit var refresh: Runnable
+        val adminButton = btn("מנהלים", false) {
+            if (!active() || loadingAdmins || admins != null || query() == null) return@btn
+            val request = generation
+            loadingAdmins = true
+            field.post(refresh)
+            thread {
+                val result = try {
+                    if (!store.isCurrent(bot) || !accessNow(bot, chat).supportsMentions()) null
+                    else administratorMentions(api(bot).callArr("getChatAdministrators",
+                        JSONObject().put("chat_id", owner.chatId)))
+                } catch (_: Exception) { null }
+                post {
+                    if (!active() || request != generation || !store.isCurrent(bot)) return@post
+                    loadingAdmins = false
+                    admins = result
+                    if (result == null) toast("לא ניתן לטעון את מנהלי הקבוצה")
+                    refresh.run()
+                }
+            }
+        }.apply { contentDescription = "טעינת מנהלי הקבוצה מטלגרם" }
+        header.addView(note, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(adminButton)
+        header.addView(iconButton("close", "סגירת הצעות לתיוג", MUTED) {
+            dismissed = query()
+            reset()
+        })
+        refresh = Runnable {
+            val token = query()
+            if (token == null || token == dismissed) {
+                if (section.visibility == View.VISIBLE) reset()
+                return@Runnable
+            }
+            dismissed = null
+            if (list.parent == null) section.addView(list, LinearLayout.LayoutParams(-1, dp(96)))
+            section.visibility = View.VISIBLE
+            if (local == null && !loading) {
+                val request = generation
+                loading = true
+                thread {
+                    val data = try {
+                        val id = bot.getLong("id")
+                        localMentions(store.messages(id, owner.chatId), id, owner.threadId)
+                    } catch (_: Exception) { emptyList() }
+                    post {
+                        if (!active() || request != generation || !store.isCurrent(bot)) return@post
+                        loading = false
+                        local = data
+                        refresh.run()
+                    }
+                }
+            }
+            adminButton.isEnabled = !loadingAdmins && admins == null
+            adminButton.text = when {
+                loadingAdmins -> "בטעינה…"
+                admins != null -> "מנהלים נטענו"
+                else -> "מנהלים"
+            }
+            val matches = (admins.orEmpty() + local.orEmpty()).asSequence().distinctBy { it.id }
+                .filter { it.matches(token.key) }.take(20).toList()
+            note.text = if (loading) "חיפוש מקומי…" else "רשימה חלקית"
+            rows.removeAllViews()
+            for (target in matches) {
+                val identity = target.username?.let { "@$it" } ?: "מזהה ‎${target.id}"
+                rows.addView(tv("${target.name}  ·  $identity", 16f).apply {
+                    minimumHeight = dp(48)
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    background = touch(SURFACE, 0)
+                    setPaddingRelative(dp(14), dp(4), dp(14), dp(4))
+                    contentDescription = "תיוג ${target.name} · $identity"
+                    setOnClickListener { choose(target, token) }
+                })
+            }
+            if (matches.isEmpty() && !loading) rows.addView(tv("אין התאמות ברשימה החלקית", 14f, MUTED))
+            list.scrollTo(0, 0)
+        }
+        field.cursorChanged = {
+            field.removeCallbacks(refresh)
+            if (enabled) field.post(refresh)
+        }
+        paintLinks()
+        field.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                if (activeInput !== field || owner !== draft) return
+                saveLinks(links().mapNotNull { it.changed(start, before, count) })
+            }
+            override fun afterTextChanged(value: android.text.Editable?) {
+                if (activeInput !== field || owner !== draft) return
+                field.position.version++
+                if (editing) owner.editText = value.toString() else owner.text = value.toString()
+                paintLinks()
+                dismissed = null
+                field.cursorChanged?.invoke()
+            }
+        })
+        return { allowed ->
+            enabled = allowed
+            if (allowed) field.cursorChanged?.invoke() else reset()
+        }
+    }
+
+    private fun scheduledMessage(bot: JSONObject, chat: JSONObject) {
+        val owner = draft
+        val botId = bot.getLong("id")
+        val scope = owner.scope
+        fun current() = currentBot === bot && currentChat === chat && owner === draft && chatSearch == null &&
+            scope.chat == chat.getLong("id") && scope.credential == bot.getString("credential_revision") &&
+            store.isCurrent(bot) && !isDestroyed && !isFinishing
+        if (!current()) return
+        val clock = ScheduleTime()
+        val target = buildString {
+            appendLine(managementIdentity("בוט", bot.optString("name"), botId))
+            append(managementIdentity("צ׳אט", chatTitle(chat), scope.chat))
+            if (chat.isForum()) {
+                val name = topicLabels(store.messages(botId, scope.chat))[scope.topic] ?: "ללא שם בהיסטוריה המקומית"
+                append("\n" + managementIdentity("נושא", name, scope.topic))
+            }
+        }
+        val note = "תזמון מקומי חד־פעמי. המכשיר צריך להיות דולק ומחובר לרשת. השעה אינה מובטחת. באיחור של יותר מחמש דקות ההודעה לא תישלח."
+        fun edit(old: ScheduledText?) {
+            if (!current()) return
+            val field = activeInput
+            val original = field?.text?.toString().orEmpty()
+            fun ready() = current() && (old != null || (field === activeInput && field?.isEnabled == true &&
+                field.text.toString() == original && owner.edit == null && owner.reply == null &&
+                owner.mentions.isEmpty() && owner.parseMode == null && !owner.silent &&
+                owner.chosenFile == null && app.pendingSend(owner) == null))
+            if (!ready()) {
+                toast("לתזמון חדש נדרשת אפשרות לשלוח טקסט רגיל, ללא תגובה, קובץ, תיוג לפי שם או שליחה שקטה")
+                return
+            }
+            fun privateField(label: String, value: String, numeric: Boolean) =
+                input(label, multi = !numeric, type = if (numeric) InputType.TYPE_CLASS_NUMBER else InputType.TYPE_CLASS_TEXT).apply {
+                    isSaveEnabled = false
+                    importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                    imeOptions = imeOptions or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                    setText(value)
+                }
+            val body = privateField("תוכן ההודעה", old?.text ?: original, false)
+            val parts = clock.display(old?.due ?: System.currentTimeMillis()).split(" ")
+            val day = privateField("תאריך", parts[0].replace("/", ""), true)
+            val hour = privateField("שעה", if (old == null) "" else parts[1].replace(":", ""), true)
+            val form = form(tv(target), body, tv("תאריך במכשיר · יום, חודש ושנה, למשל 31012030"), day,
+                tv("שעה ודקות · למשל 0930"), hour, tv(note, 14f, MUTED))
+            dialog(if (old == null) "תזמון הודעה" else "עריכת תזמון", form, "המשך לאישור", true) {
+                val text = body.text.toString()
+                if (text.isBlank() || text.length > 4096) throw ApiException("יש להזין טקסט באורך של עד 4,096 תווים")
+                val due = clock.parse(day.text.toString(), hour.text.toString())
+                    ?: throw ApiException("יש לבחור תאריך ושעה תקינים וחד־משמעיים")
+                if (due <= System.currentTimeMillis()) throw ApiException("יש לבחור שעה בעתיד")
+                if (!ready()) throw ApiException("השיחה או הטיוטה השתנו")
+                val summary = form(tv(target), tv("מועד השליחה במכשיר · ‎${clock.display(due)}", 16f, INK, true),
+                    tv(text), tv(note, 14f, INK))
+                var confirmed = false
+                dialog("אישור תזמון", summary, "אישור תזמון", true) confirm@{
+                    if (confirmed) return@confirm
+                    if (!ready()) throw ApiException("השיחה או הטיוטה השתנו")
+                    confirmed = true
+                    bgTask {
+                        try { app.schedules.schedule(botId, scope, text, due, old?.id) }
+                        catch (e: RetryConflict) { throw e }
+                        catch (_: Exception) { throw ApiException("לא ניתן לשמור את התזמון. יש לבדוק את מצב ההודעה המתוזמנת") }
+                        post {
+                            if (ready() && old == null && original == text) field?.setText("")
+                            if (current()) toast("התזמון נשמר במכשיר. לניהול יש לפתוח את פעולות הצ׳אט")
+                        }
+                        null
+                    }
+                }
+            }
+        }
         bgTask {
-            var sent = false
-            try {
-                val access = requireSend(bot, chat, SendKind.TEXT)
-                if (access.kind == ChatKind.CHANNEL && extra?.optJSONObject("reply_markup")?.has("keyboard") == true)
-                    throw ApiException("ערוצים אינם תומכים במקלדת תשובה")
-                val method = if (edit == null) "sendMessage" else "editMessageText"
-                val res = api(bot).callObj(method, params)
-                sent = true
-                updates.saveMessage(bot, res, outgoing = true, sentThread = owner.threadId)
-            } finally {
-                // Use the application dispatcher so a rotation cannot leave a draft permanently busy.
-                app.finishSend(owner, sent, text, edit, reply)
+            val item = app.schedules.lookup(botId, scope)
+            post {
+                if (!current()) return@post
+                if (item == null) { edit(null); return@post }
+                val title = when (item.state) {
+                    ScheduleState.WAITING -> "ממתינה לשליחה"
+                    ScheduleState.BLOCKED -> "לא נשלחה · לא ניתן לאמת את המועד, החיבור או ההרשאות"
+                    ScheduleState.DUPLICATE_RISK -> "לא נשלחה · יש לבדוק ניסיון קודם לפני שליחה נוספת"
+                    ScheduleState.MISSED -> "המועד עבר · לא נשלחה"
+                    ScheduleState.INTERRUPTED -> "התזמון אינו פעיל במערכת · לא נשלחה"
+                    ScheduleState.REJECTED -> "טלגרם דחתה את השליחה"
+                    ScheduleState.SENT -> "טלגרם אישרה את השליחה"
+                    ScheduleState.CANCELLED -> "התזמון בוטל"
+                    ScheduleState.UNCERTAIN -> "אין עדיין אישור · ייתכן שנשלחה. אין ניסיון חוזר אוטומטי"
+                }
+                val waiting = item.state == ScheduleState.WAITING
+                val info = form(tv(target), tv("‎${clock.display(item.due)} · $title", 16f, INK, true))
+                if (item.text.isNotBlank()) info.addView(tv(item.text))
+                if (waiting) info.addView(tv(note, 14f, MUTED))
+                val recoverable = item.state in setOf(ScheduleState.MISSED, ScheduleState.BLOCKED, ScheduleState.INTERRUPTED,
+                    ScheduleState.REJECTED, ScheduleState.DUPLICATE_RISK)
+                    && item.text.isNotBlank()
+                if (item.state == ScheduleState.UNCERTAIN && item.text.isNotBlank())
+                    info.addView(tv("הטקסט נשמר לעיון. לפני שליחה נוספת יש לוודא שההודעה לא הגיעה.", 14f, MUTED))
+                val panel = AlertDialog.Builder(this).setCustomTitle(menuTitle("הודעה מתוזמנת"))
+                    .setView(ScrollView(this).apply { addView(info) }).setNegativeButton("סגור", null).create()
+                panel.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                if (waiting) info.addView(btn("עריכת תזמון", false) { panel.dismiss(); edit(item) })
+                if (recoverable) info.addView(btn("שחזר טקסט לטיוטה", false) {
+                    val field = activeInput
+                    fun canRestore() = current() && field != null && field === activeInput &&
+                        field.isEnabled && field.isShown && field.text.isEmpty() && owner.edit == null && owner.reply == null &&
+                        owner.mentions.isEmpty() && owner.parseMode == null && !owner.silent &&
+                        owner.chosenFile == null && app.pendingSend(owner) == null
+                    if (field?.isEnabled != true || !field.isShown) {
+                        toast("הכתיבה אינה זמינה כרגע. הטקסט נשמר בתוצאה במכשיר")
+                    } else if (!canRestore()) {
+                        toast("יש לפתוח טיוטה ריקה באותה שיחה כדי לשחזר את הטקסט")
+                    } else bgTask {
+                        val fresh = app.schedules.lookup(botId, scope)
+                        post {
+                            if (canRestore() && fresh != null && fresh.id == item.id && fresh.state == item.state &&
+                                fresh.text == item.text) {
+                                field?.setText(fresh.text)
+                                panel.dismiss()
+                                toast("הטקסט שוחזר לטיוטה. לא נשלחה הודעה.")
+                            } else if (current()) toast("הטיוטה או התזמון השתנו. יש לפתוח שוב את התוצאה.")
+                        }
+                        null
+                    }
+                })
+                info.addView(btn(if (waiting) "ביטול תזמון" else "הסרת התוצאה מהרשימה", false) {
+                    panel.dismiss()
+                    if (current()) bgTask {
+                        val done = if (waiting) app.schedules.cancel(botId, scope, item.id)
+                            else app.schedules.dismiss(botId, scope, item.id)
+                        when {
+                            !done -> "המצב השתנה. יש לפתוח שוב את ההודעה המתוזמנת"
+                            waiting -> "התזמון בוטל"
+                            else -> "התוצאה הוסרה מהמכשיר"
+                        }
+                    }
+                })
+                panel.present()
             }
             null
         }
     }
 
+    private fun reviewWarning(bot: JSONObject, chat: JSONObject, owner: Composer, message: SubmittedMessage,
+                              action: String, generation: Long) {
+        fun current() = !isFinishing && !isDestroyed && owner === draft && currentBot === bot &&
+            currentChat === chat && owner.chatId == chat.optLong("id") &&
+            owner.revision == bot.optString("credential_revision") && store.isCurrent(bot)
+        if (!current()) return
+        val target = buildString {
+            appendLine(managementIdentity("בוט", bot.optString("name"), bot.getLong("id")))
+            appendLine(managementIdentity("שיחה", chatTitle(chat), owner.chatId))
+            if (chat.isForum()) appendLine(if (owner.threadId == 0L) "נושא כללי" else "נושא ‎#${owner.threadId}")
+            append(action)
+        }
+        val effect = if (message.isUpload) "האזהרה משותפת לכל ההעלאות מסוג זה ביעד הזה."
+            else "תוסר רק האזהרה של הבקשה המדויקת הזאת."
+        var used = false
+        dialog("הסרת אזהרה מקומית", form(tv(target), tv("$effect לא תישלח הודעה. " +
+            "בפעם הבאה ייתכן שלא תופיע אזהרת כפילות. יש להסיר רק לאחר בדיקת התוצאה בטלגרם.")),
+            "בדקתי, הסר אזהרה", true) {
+            if (used || !current()) return@dialog
+            used = true
+            app.dismissWarning(bot.getLong("id"), owner.scope, message, generation) { removed ->
+                if (current()) toast(if (removed) "האזהרה הוסרה במכשיר. לא נשלחה הודעה."
+                    else "האזהרה לא הוסרה. יש לבדוק שוב לאחר סיום פעולות פעילות.")
+            }
+        }
+    }
+
+    private fun sendText(bot: JSONObject, chat: JSONObject, textIn: EditText, extra: JSONObject? = null,
+                         confirmed: SubmittedMessage? = null, reviewOnly: Boolean = false) {
+        val text = textIn.text.toString()
+        if (text.isBlank() && extra == null) return
+        val owner = draft
+        if (isFinishing || isDestroyed || textIn !== activeInput || textIn !is ComposerField || !textIn.isEnabled || chatSearch != null ||
+            owner !== textIn.owner || app.pendingSend(owner) != null) return
+        val edit = owner.edit
+        val params = if (edit == null) owner.parameters() else JSONObject()
+            .put("chat_id", owner.chatId).put("message_id", edit.getLong("id"))
+        params.put("text", text)
+        val links = if (edit == null) owner.mentions else owner.editMentions
+        if (links.isNotEmpty()) {
+            if (owner.parseMode != null) {
+                menu("תיוג לפי שם דורש עיצוב רגיל. לעבור לעיצוב רגיל לפני השליחה?",
+                    listOf("מעבר לעיצוב רגיל" to { owner.parseMode = null }))
+                return
+            }
+            if (links.any { !text.startsWith(it.label, it.start) }) {
+                toast("הטקסט השתנה. יש לבחור שוב את התיוג")
+                return
+            }
+            params.put("entities", JSONArray(links.sortedBy { it.start }.map { it.entity() }))
+        } else owner.parseMode?.let { params.put("parse_mode", it) }
+        extra?.keys()?.forEach { params.put(it, extra.opt(it)) }
+        val submitted = SubmittedMessage(text, edit?.optLong("id"), params)
+        val action = if (edit == null) "הודעת הטקסט שבטיוטה" else "עריכת הודעה ‎#${edit.getLong("id")}"
+        if (reviewOnly) {
+            val generation = app.warningGeneration
+            val version = owner.position.version
+            bgTask {
+                val exact = store.retryLedger.snapshot(owner.revision).exact(owner.scope, submitted)
+                post {
+                    if (owner !== draft || edit !== owner.edit || version != owner.position.version) return@post
+                    if (exact) reviewWarning(bot, chat, owner, submitted, action, generation)
+                    else toast("לא נמצאה אזהרה שתואמת לטיוטה ולאפשרויות השליחה הנוכחיות")
+                }
+                null
+            }
+            return
+        }
+        if (confirmed != null) {
+            if (confirmed.sameRequest(submitted)) deliverMessage(bot, chat, textIn, submitted, params, prompt = null)
+            return
+        }
+        val version = owner.position.version
+        deliverMessage(bot, chat, textIn, submitted, params) { exact ->
+            if (owner !== draft || edit !== owner.edit || owner.position.version != version) return@deliverMessage
+            val question = if (edit == null) "ייתכן שההודעה כבר נשלחה. לשלוח שוב?" else "ייתכן שהעריכה נשמרה. לנסות שוב?"
+            var consumed = false
+            val generation = app.warningGeneration
+            val items = mutableListOf<Pair<String, () -> Unit>>("ניסיון חוזר" to {
+                if (!consumed && owner === draft && edit === owner.edit && owner.position.version == version) {
+                    consumed = true
+                    sendText(bot, chat, textIn, extra, confirmed = submitted)
+                }
+            })
+            if (exact) items.add("הסרת אזהרה ללא שליחה" to {
+                if (owner.position.version == version && edit === owner.edit)
+                    reviewWarning(bot, chat, owner, submitted, action, generation)
+            })
+            menu(question, items)
+        }
+    }
+
+    // Only the explicit retry callbacks may omit the prompt.
+    private fun deliverMessage(bot: JSONObject, chat: JSONObject, field: ComposerField,
+                               submitted: SubmittedMessage, params: JSONObject, prompt: ((Boolean) -> Unit)?) {
+        val owner = field.owner
+        val extra = submitted.extra
+        val edit = params.has("message_id")
+        val method = extra?.method ?: if (edit) "editMessageText" else "sendMessage"
+        val attempt = MessageAttempt(owner, submitted)
+        if (!app.beginSend(attempt)) return
+        field.renderDelivery?.invoke()
+        thread {
+            val scope = owner.scope
+            val ledger = store.retryLedger
+            val storageFailure = "לא ניתן לשמור את מצב השליחה במכשיר"
+            if (prompt != null) {
+                val snapshot = try {
+                    ledger.snapshot(scope.credential)
+                } catch (_: Exception) {
+                    app.finishSend(attempt, MessageResult(false, "הבקשה לא נשלחה. $storageFailure"))
+                    return@thread
+                }
+                if (snapshot.needsConfirmation(scope, submitted)) {
+                    app.requestRetry(attempt) {
+                        if (!isFinishing && !isDestroyed && field === activeInput && owner === draft &&
+                            chatSearch == null && store.isCurrent(bot)) prompt(snapshot.exact(scope, submitted))
+                    }
+                    return@thread
+                }
+            }
+            var claim: RetryLedger.Claim? = null
+            val result = messageResult(edit, checkAccess = {
+                val access = if (extra == null) requireSend(bot, chat, SendKind.TEXT)
+                    else extraAccess(bot, owner, extra, params)
+                checkQuote(bot, owner, access, params)
+                if (access.kind == ChatKind.CHANNEL && params.optJSONObject("reply_markup")?.has("keyboard") == true)
+                    throw ApiException("ערוצים אינם תומכים במקלדת תשובה")
+                val client = api(bot)
+                // A form belongs to the field that opened it, even during slow permission checks.
+                if (extra != null && field !== activeInput) throw ApiException("יעד השליחה השתנה")
+                claim = try {
+                    store.claimSend(bot.getLong("id"), scope, submitted, confirmed = prompt == null)
+                } catch (e: ApiException) {
+                    throw e
+                } catch (_: Exception) {
+                    throw ApiException(storageFailure)
+                }
+                if (!store.isCurrent(bot) || (extra != null && field !== activeInput))
+                    throw ApiException("יעד השליחה השתנה")
+                client
+            }, submit = { client ->
+                val res = client.callObj(method, params)
+                val messageId = res.optLong("message_id")
+                val topic = forumThread(res)
+                if (messageId <= 0 || res.optJSONObject("chat")?.optLong("id") != owner.chatId ||
+                    (topic != 0L && topic != owner.threadId) || (edit && messageId != params.getLong("message_id")))
+                    throw ApiException("תשובה לא תקינה מטלגרם")
+                res
+            }, save = { updates.saveMessage(bot, it, outgoing = true, sentThread = owner.threadId) })
+            val finalResult = try {
+                claim?.let { ledger.complete(it, result) }
+                result
+            } catch (_: Exception) {
+                // Never convert a remote success into a failed send. The old fence is conservative.
+                val notice = result.notice ?: "טלגרם אישרה את הפעולה."
+                result.copy(notice = "$notice לא ניתן לעדכן את אזהרת הכפילות במכשיר.")
+            }
+            app.finishSend(attempt, finalResult)
+        }
+    }
+
+    override fun onUploadProgress(scope: SendScope) {
+        if (!isFinishing && !isDestroyed && draft.scope == scope) (activeInput as? ComposerField)?.renderDelivery?.invoke()
+    }
+
     override fun onSent(owner: Composer) {
-        if (draft !== owner || isFinishing || isDestroyed) return
+        if (draft.scope != owner.scope || isFinishing || isDestroyed) return
         val bot = currentBot ?: return
         val chat = currentChat ?: return
-        if (owner.edit == null && owner.reply == null) {
-            if (showingContext) showChat(bot, chat)
-            else if (owner.text.isEmpty()) activeInput?.text?.clear()
+        val field = activeInput as? ComposerField ?: return
+        app.takeExtraNotice(draft)?.let { draft.deliveryNotice = it }
+        val upload = app.takeUploadResult(draft)
+        if (upload != null) draft.recordUpload(upload)
+        if (draft !== owner) {
+            // Returning to the same topic while a write is in flight creates a fresh draft.
+            if (upload == null) draft.deliveryNotice = owner.deliveryNotice
+            field.renderDelivery?.invoke()
+            return
+        }
+        field.renderDelivery?.invoke()
+        if (field.position !== owner.position || showingContext != (owner.reply != null || owner.edit != null)) {
+            showChat(bot, chat, resumeAt = root?.let(::readingPosition))
+        } else if (owner.edit == null && owner.text.isEmpty() && field.length() > 0) {
+            field.text.clear()
         }
     }
 
     private var showingContext = false
 
-    private fun attachMenu(bot: JSONObject, chat: JSONObject, textIn: EditText, access: ChatAccess) {
+    private fun attachMenu(bot: JSONObject, chat: JSONObject, textIn: ComposerField, access: ChatAccess) {
         val items = mutableListOf<Pair<String, () -> Unit>>()
         fun add(kind: SendKind, label: String, run: () -> Unit) {
             if (access.canSend(kind)) items.add(label to run)
         }
-        add(SendKind.PHOTO, "תמונה") { pickFile("sendPhoto", "image/*") }
-        add(SendKind.DOCUMENT, "קובץ") { pickFile("sendDocument", "*/*") }
-        add(SendKind.VIDEO, "וידאו") { pickFile("sendVideo", "video/*") }
-        add(SendKind.AUDIO, "אודיו") { pickFile("sendAudio", "audio/*") }
-        add(SendKind.VOICE, "הודעה קולית") { pickFile("sendVoice", "audio/*") }
-        add(SendKind.OTHER, "הנפשה") { pickFile("sendAnimation", "image/gif") }
-        add(SendKind.OTHER, "מדבקה לפי מזהה קובץ") { stickerDialog(bot, chat) }
-        add(SendKind.POLL, "סקר") { pollDialog(bot, chat) }
-        add(SendKind.OTHER, "קובייה / משחק") { diceMenu(bot, chat) }
-        add(SendKind.TEXT, "מיקום") { locationDialog(bot, chat) }
-        add(SendKind.TEXT, "איש קשר") { contactDialog(bot, chat) }
+        UploadType.entries.forEach { type ->
+            add(type.kind, type.title) {
+                if (textIn === activeInput) pickFile(type)
+            }
+        }
+        val reply = textIn.owner.reply
+        var opened = false
+        fun extra(type: ExtraType, open: ((JSONObject) -> Unit) -> Unit) {
+            add(type.kind, type.title) {
+                if (!opened && textIn === activeInput && textIn.owner === draft && draft.reply === reply &&
+                    draft.edit == null && app.pendingSend(draft) == null) {
+                    opened = true
+                    var submitted = false
+                    open { fields ->
+                        if (!submitted) {
+                            submitted = true
+                            sendExtra(bot, chat, textIn, reply, type, fields)
+                        }
+                    }
+                }
+            }
+        }
+        extra(ExtraType.STICKER, ::stickerDialog)
+        extra(ExtraType.POLL, ::pollDialog)
+        extra(ExtraType.DICE, ::diceMenu)
+        extra(ExtraType.LOCATION, ::locationDialog)
+        extra(ExtraType.CONTACT, ::contactDialog)
         add(SendKind.TEXT, "כפתורים צמודים להודעה") { inlineDialog(bot, chat, textIn) }
         if (access.kind != ChatKind.CHANNEL) add(SendKind.TEXT, "מקלדת תשובה") { replyKeyboardDialog(bot, chat, textIn) }
         add(SendKind.TEXT, "עיצוב טקסט: ${when (draft.parseMode) { "HTML" -> "תגיות"; "MarkdownV2" -> "סימנים"; else -> "רגיל" }}") {
@@ -1381,13 +2710,15 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     private companion object {
+        private const val RETURN_BUTTON = "return_to_reply"
         private const val GRADIENT_PRESETS = 9
     }
 
-    private fun pickFile(method: String, mime: String) {
+    private fun pickFile(upload: UploadType) {
         val target = activeWallpaperChat() ?: return
+        if (pendingUpload != null || draft.chosenFile != null || app.pendingSend(draft) != null) return
         pendingUpload = Bundle().apply {
-            putString("method", method)
+            putString("method", upload.method)
             putLong("bot", target.botId)
             putLong("chat", target.chatId)
             putLong("thread", draft.threadId)
@@ -1399,7 +2730,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         try {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                type = mime; addCategory(Intent.CATEGORY_OPENABLE)
+                type = upload.mime; addCategory(Intent.CATEGORY_OPENABLE)
             }, 42)
         } catch (_: android.content.ActivityNotFoundException) {
             pendingUpload = null
@@ -1436,7 +2767,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         val uri = data?.data ?: return
         val bot = currentBot ?: return
         val chat = currentChat ?: return
-        if (uri.scheme != "content" || pending.getLong("bot") != bot.optLong("id") ||
+        if (uri.scheme != "content" || uri.authority == "$packageName.incoming" || !store.isCurrent(bot) ||
+            app.pendingSend(draft) != null || draft.chosenFile != null || pending.getLong("bot") != bot.optLong("id") ||
             pending.getLong("chat") != chat.optLong("id") || pending.getLong("thread") != draft.threadId ||
             pending.getString("revision") != bot.optString("credential_revision")) {
             toast("הקובץ לא נשלח. יש לבחור אותו שוב בצ'אט המתאים.")
@@ -1449,35 +2781,143 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             toast("הקובץ לא נשלח. יש לבחור שוב את הציטוט.")
             return
         }
-        val method = pending.getString("method") ?: return
-        val field = when (method) {
-            "sendPhoto" -> "photo"; "sendVideo" -> "video"; "sendAudio" -> "audio"
-            "sendVoice" -> "voice"; "sendAnimation" -> "animation"; else -> "document"
+        if (owner.edit != null || (owner.reply?.optLong("id") ?: 0L) != pending.getLong("reply")) {
+            toast("התגובה השתנתה. יש לבחור את הקובץ מחדש.")
+            return
         }
-        bgTask {
-            requireSend(bot, chat, when (method) {
-                "sendPhoto" -> SendKind.PHOTO; "sendVideo" -> SendKind.VIDEO; "sendAudio" -> SendKind.AUDIO
-                "sendVoice" -> SendKind.VOICE; "sendAnimation" -> SendKind.OTHER; else -> SendKind.DOCUMENT
-            })
-            var name = "file"
-            val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
-            contentResolver.query(uri, columns, null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (i >= 0) name = c.getString(i) ?: name
-                    val size = c.getColumnIndex(OpenableColumns.SIZE)
-                    if (size >= 0 && !c.isNull(size) && c.getLong(size) > uploadLimit(method))
-                        throw ApiException("הקובץ גדול מהמותר (${uploadLimit(method) / 1048576} מגה־בייט)")
+        val type = UploadType.entries.firstOrNull { it.method == pending.getString("method") } ?: return
+        val params = messageParameters(owner.chatId, pending.getBoolean("silent"), pending.getLong("reply"), selection)
+            .withThread(owner.threadId)
+        val file = ChosenFile(uri, type, reply, params)
+        owner.chosenFile = file
+        confirmFile(bot, chat, owner, file)
+    }
+
+    private fun confirmFile(bot: JSONObject, chat: JSONObject, owner: Composer, file: ChosenFile) {
+        val generation = app.warningGeneration
+        thread {
+            val warning = runCatching { store.retryLedger.uploadWarning(owner.scope, file.type) }
+            post {
+                if (owner !== draft || owner.chosenFile !== file) return@post
+                if (!store.isCurrent(bot) || app.pendingSend(owner) != null || currentChat?.optLong("id") != owner.chatId) {
+                    owner.chosenFile = null
+                    toast("ההקשר השתנה. יש לבחור את הקובץ מחדש")
+                    return@post
+                }
+                val prior = warning.getOrElse { error ->
+                    owner.chosenFile = null
+                    val detail = (error as? ApiException)?.displayMessage() ?: "לא ניתן לבדוק אזהרות כפילות במכשיר"
+                    toast("הקובץ לא נשלח. $detail")
+                    return@post
+                }
+                presentFileConfirmation(bot, chat, owner, file, prior, generation)
+            }
+        }
+    }
+
+    private fun presentFileConfirmation(bot: JSONObject, chat: JSONObject, owner: Composer, file: ChosenFile,
+                                        prior: Boolean, generation: Long) {
+        fun discard() {
+            if (owner.chosenFile === file) owner.chosenFile = null
+        }
+        val target = buildString {
+            if (prior) append("ייתכן שהעלאה קודמת מסוג זה לאותו יעד כבר נשלחה. לא נבדק אם זה אותו קובץ. " +
+                "בדקו את השיחה לפני שליחה נוספת. שליחה נוספת לא תסיר את האזהרה הקודמת.\n\n")
+            append("בוט: ").append(bot.optString("name")).append("\nשיחה: ").append(chatTitle(chat))
+            if (chat.isForum()) append("\nנושא: ").append(if (owner.threadId > 0) owner.threadId.toString() else "כללי")
+            file.reply?.let { append("\nבתגובה להודעה ").append(it.optLong("id")) }
+            if (file.parameters.optBoolean("disable_notification")) append("\nשליחה שקטה")
+        }
+        val summary = tv(target, 16f, INK).apply { setPaddingRelative(dp(24), dp(6), dp(24), dp(12)) }
+        val title = menuTitle("שליחת ${file.type.title}").apply { leading(R.drawable.tg_msg_input_attach2) }
+        fileConfirmation?.dismiss()
+        fileConfirmation = AlertDialog.Builder(this).setCustomTitle(title).setView(ScrollView(this).apply { addView(summary) })
+            .setOnDismissListener { if (fileConfirmation === it) fileConfirmation = null }
+            .apply {
+                if (prior) setNeutralButton("הסר אזהרה") { _, _ ->
+                    if (owner.chosenFile === file) {
+                        discard()
+                        reviewWarning(bot, chat, owner, SubmittedMessage.forUpload(file.type), file.type.title, generation)
+                    }
                 }
             }
-            val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-            val extra = messageParameters(chat.getLong("id"), pending.getBoolean("silent"), pending.getLong("reply"), selection).withThread(owner.threadId)
-            val res = contentResolver.openInputStream(uri)?.use {
-                api(bot).upload(method, field, name, mime, it, extra)
-            } ?: throw ApiException("לא ניתן לקרוא את הקובץ")
-            updates.saveMessage(bot, res, outgoing = true, sentThread = owner.threadId)
-            app.finishAttachment(owner, reply)
-            "נשלח ✅"
+            .setNegativeButton("ביטול") { _, _ -> discard() }
+            .setOnCancelListener { discard() }
+            .setPositiveButton(if (prior) "שליחה נוספת" else "שליחה") { _, _ ->
+                if (owner.chosenFile !== file || isDestroyed || isFinishing || owner !== draft) return@setPositiveButton
+                discard()
+                if (owner.reply !== file.reply || owner.edit != null || !store.isCurrent(bot) ||
+                    owner.revision != bot.optString("credential_revision") || owner.chatId != chat.optLong("id")) {
+                    toast("היעד או התגובה השתנו. יש לבחור את הקובץ מחדש.")
+                    return@setPositiveButton
+                }
+                val attempt = UploadAttempt(owner, file.reply)
+                if (!app.beginSend(attempt)) return@setPositiveButton
+                onUploadProgress(owner.scope)
+                thread {
+                    val marker = SubmittedMessage.forUpload(file.type)
+                    var claim: RetryLedger.Claim? = null
+                    val result = attempt.run(submit = {
+                        val access = requireSend(bot, chat, file.type.kind)
+                        checkQuote(bot, owner, access, file.parameters)
+                        store.requireUploadChat(bot.getLong("id"), owner.scope)
+                        sendFile(bot, file, attempt) {
+                            app.uploadChanged(attempt)
+                            claim = try {
+                                store.claimSend(bot.getLong("id"), owner.scope, marker, confirmed = prior)
+                            } catch (e: ApiException) {
+                                throw e
+                            } catch (_: Exception) {
+                                throw ApiException("לא ניתן לשמור את מצב השליחה במכשיר")
+                            }
+                            store.requireUploadChat(bot.getLong("id"), owner.scope)
+                        }
+                    }, save = { updates.saveMessage(bot, it, outgoing = true, sentThread = owner.threadId) })
+                    val finalResult = try {
+                        claim?.let { store.retryLedger.complete(it,
+                            MessageResult(result.accepted, uncertain = result.uncertain)) }
+                        result
+                    } catch (_: Exception) {
+                        result.copy(label = result.label + " לא ניתן לעדכן את אזהרת הכפילות במכשיר.")
+                    }
+                    app.finishUpload(attempt, finalResult)
+                }
+            }.create().present(sheet = true)
+    }
+
+    private fun sendFile(bot: JSONObject, file: ChosenFile, attempt: UploadAttempt,
+                         reserve: () -> Unit): JSONObject {
+        check(!attempt.cancelled)
+        val type = file.type
+        val uri = file.uri
+        var name = "file"
+        val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+        contentResolver.query(uri, columns, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (i >= 0) name = c.getString(i) ?: name
+                val size = c.getColumnIndex(OpenableColumns.SIZE)
+                if (size >= 0 && !c.isNull(size) && c.getLong(size) > uploadLimit(type.method))
+                    throw ApiException("הקובץ גדול מהמותר (${uploadLimit(type.method) / 1048576} מגה־בייט)")
+            }
+        }
+        check(!attempt.cancelled)
+        val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+        val input = contentResolver.openInputStream(uri)?.buffered() ?: throw ApiException("לא ניתן לקרוא את הקובץ")
+        try {
+            input.mark(1)
+            if (input.read() == -1) throw ApiException("הקובץ ריק")
+            input.reset()
+            val client = api(bot)
+            check(attempt.startWriting(reserve))
+            app.uploadChanged(attempt)
+            return client.upload(type.method, type.field, name, mime, input, file.parameters) { count, complete ->
+                attempt.progress(count, complete)
+                app.uploadChanged(attempt)
+            }
+        } finally {
+            // A provider close failure cannot undo a Telegram acknowledgement.
+            try { input.close() } catch (_: Exception) { }
         }
     }
 
@@ -1499,7 +2939,13 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 }
             }
             val canEdit = m.optBoolean("outgoing") && m.optString("raw_text").isNotEmpty() && access.canSend(SendKind.TEXT)
-            if (canEdit) items.add("עריכה" to { draft.edit = m; draft.editText = m.optString("raw_text"); draft.reply = null; showChat(bot, chat) })
+            if (canEdit) items.add("עריכה" to {
+                draft.edit = m
+                draft.editing = FieldPosition(focus = true)
+                draft.editText = m.optString("raw_text")
+                draft.editMentions = mentionLinks(draft.editText, m.optJSONArray("mention_links"))
+                restoreChatPosition(bot, chat)
+            })
             if (access.allows(ChatOp.PIN) && !m.optBoolean("service")) {
                 items.add("הצמד" to { bgTask {
                     requireOp(bot, chat, ChatOp.PIN); api(bot).callBool("pinChatMessage", params()); "הוצמד"
@@ -1528,14 +2974,14 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
             if (canDelete(access, m)) items.add("מחק" to {
                 menu("למחוק את ההודעה גם בטלגרם?", listOf("כן, מחק" to { bgTask {
-                    if (!canDelete(accessNow(bot, chat), m)) throw ApiException("אי אפשר למחוק את ההודעה")
+                    if (!canDelete(managementAccess(bot, chat), m)) throw ApiException("אי אפשר למחוק את ההודעה")
                     api(bot).callBool("deleteMessage", params())
                     store.deleteMessage(bot, cid, id)
                     post {
                         if (activeWallpaperChat() == wallpaperChat(bot, chat)) {
                             if (draft.reply?.optLong("id") == id || draft.edit?.optLong("id") == id) {
-                                draft.reply = null
-                                draft.edit = null
+                                if (draft.reply?.optLong("id") == id) draft.reply = null
+                                if (draft.edit?.optLong("id") == id) draft.edit = null
                                 showChat(bot, chat)
                             } else showChat(bot, chat, keepScroll = true)
                         }
@@ -1609,12 +3055,120 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
+    // Opening the actions menu already performed a user-requested lookup. Never poll the sheet.
+    private fun showPermissions(bot: JSONObject, chat: JSONObject, initial: ChatAccess) {
+        val owner = draft
+        val target = accessKey(bot, chat)
+        val channel = chat.optString("type") == "channel"
+        val identities = managementIdentity("בוט", bot.optString("name"), target.first) + "\n\n" +
+            managementIdentity(if (channel) "ערוץ" else "קבוצה", chatTitle(chat), target.second)
+        val status = tv("", 17f, TEAL, true).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPaddingRelative(dp(4), dp(14), dp(4), dp(6))
+        }
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val body = form(tv(identities, 15f), status, rows)
+        val scroll = ScrollView(this).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            addView(body)
+        }
+        fun render(access: ChatAccess?) {
+            scroll.scrollTo(0, 0)
+            rows.removeAllViews()
+            if (access == null) {
+                status.text = "בודק את הרשאות הבוט…"
+                return
+            }
+            status.text = "מצב הבוט · " + access.roleLabel
+            if (access.role == BotRole.UNKNOWN || access.kind == ChatKind.UNKNOWN) {
+                rows.addView(tv("לא ניתן לאמת את ההרשאות. יש לבדוק את החיבור וללחוץ על רענון.", 15f, MUTED))
+                return
+            }
+            if (chat.isForum()) rows.addView(tv("הרשאות הניהול חלות על כל הקבוצה, בכל הנושאים.", 14f, MUTED))
+            if (access.role == BotRole.ADMIN && !access.directMessages) {
+                val rights = (promotionRights(access.kind) + ("can_send_welcome_messages" to "ניהול הודעות קבלת פנים"))
+                    .filter { access.hasRight(it.first) }
+                rows.addView(tv("הרשאות ניהול שהתקבלו", 15f, TEAL, true))
+                rows.addView(tv(rights.joinToString(" · ") { it.second }.ifBlank { "לא דווחו הרשאות ניהול נתמכות" }, 15f))
+            }
+            rows.addView(tv("פעולות לפי הבדיקה האחרונה", 15f, TEAL, true).apply {
+                setPaddingRelative(dp(4), dp(16), dp(4), dp(6))
+            })
+            for (item in access.managementRows()) {
+                val line = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    contentDescription = item.label + " · " + item.status
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                    setPadding(0, dp(8), 0, dp(8))
+                    addView(tv(item.label, 16f, INK, true))
+                    addView(tv(item.status, 14f, if (item.available == true) TEAL else MUTED))
+                }
+                rows.addView(line)
+                rows.addView(View(this).apply { setBackgroundColor(LINE) }, LinearLayout.LayoutParams(-1, dp(1)))
+            }
+            rows.addView(tv("לפני ביצוע פעולה ההרשאות נבדקות שוב. טלגרם קובעת אם הפעולה מותרת.", 14f, MUTED))
+        }
+        permissionSheet?.dismiss()
+        val sheet = AlertDialog.Builder(this).setCustomTitle(menuTitle("הרשאות הבוט").apply {
+            leading(R.drawable.tg_settings_privacy, TEAL)
+        }).setView(scroll).setPositiveButton("רענון", null).setNegativeButton("סגור", null).create()
+        permissionSheet = sheet
+        permissionTarget = target
+        sheet.setOnDismissListener {
+            if (permissionSheet === sheet) {
+                permissionSheet = null
+                permissionTarget = null
+            }
+        }
+        render(initial)
+        sheet.present(sheet = true)
+        val refresh = sheet.getButton(AlertDialog.BUTTON_POSITIVE)
+        refresh.minimumHeight = dp(48)
+        sheet.getButton(AlertDialog.BUTTON_NEGATIVE).minimumHeight = dp(48)
+        refresh.setOnClickListener {
+            if (permissionSheet !== sheet || !refresh.isEnabled || !sheet.isShowing) return@setOnClickListener
+            if (owner !== draft || currentBot !== bot || !store.isCurrent(bot)) {
+                sheet.dismiss()
+                return@setOnClickListener
+            }
+            refresh.isEnabled = false
+            render(null)
+            thread {
+                val latest = try { managementAccess(bot, chat) } catch (_: Exception) { ChatAccess(ChatKind.UNKNOWN) }
+                post {
+                    if (permissionSheet !== sheet || !sheet.isShowing) return@post
+                    if (owner !== draft || currentBot !== bot || !store.isCurrent(bot)) {
+                        sheet.dismiss()
+                        return@post
+                    }
+                    render(latest)
+                    refresh.isEnabled = true
+                }
+            }
+        }
+    }
+
     private fun chatActions(bot: JSONObject, chat: JSONObject) = withAccess(bot, chat) { access ->
         val cid = chat.optLong("id")
         fun params() = JSONObject().put("chat_id", cid)
         val items = mutableListOf<Pair<String, () -> Unit>>("מידע" to { chatInfo(bot, chat) })
+        val owner = draft
+        if (owner.chatId == cid && currentChat === chat) items.add("הודעה מתוזמנת" to {
+            if (owner === draft) scheduledMessage(bot, chat)
+        })
+        if (owner.chatId == cid && currentChat === chat && !activeInput?.text.isNullOrBlank())
+            items.add("בדיקת אזהרה לטיוטה ללא שליחה" to {
+                if (owner === draft) activeInput?.let { sendText(bot, chat, it, reviewOnly = true) }
+            })
+        if (chat.optString("type") in setOf("group", "supergroup", "channel")) {
+            items.add("הרשאות הבוט" to {
+                if (draft === owner && currentBot === bot && store.isCurrent(bot)) showPermissions(bot, chat, access)
+            })
+        }
         fun add(op: ChatOp, label: String, run: () -> Unit) {
-            if (access.allows(op)) items.add(label to run)
+            if (access.allows(op)) items.add(label to {
+                if (draft === owner && currentBot === bot && store.isCurrent(bot)) run()
+            })
         }
         fun setting(label: String, method: String, field: String) {
             val inp = input(label, multi = field == "description")
@@ -1675,110 +3229,330 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
         items.add("הסר מהרשימה (מקומי)" to {
             store.hideChat(bot, cid)
-            bgTask { wallpapers.setChat(wallpaperChat(bot, chat), null, null); null }
+            bgTask {
+                app.schedules.forget(bot.getString("credential_revision"), cid)
+                wallpapers.setChat(wallpaperChat(bot, chat), null, null)
+                null
+            }
             showChats(bot)
         })
         menu("פעולות צ'אט: ${chatTitle(chat)}", items)
     }
 
+    private fun confirmBan(bot: JSONObject, chat: JSONObject, id: Long, release: Boolean) {
+        if (currentBot !== bot || (currentChat != null && currentChat !== chat)) return
+        val request = Any()
+        banRequest = request
+        val botId = bot.getLong("id")
+        val chatId = chat.getLong("id")
+        val revision = bot.getString("credential_revision")
+        fun checkContext() {
+            if (banRequest !== request || !store.isCurrentCredential(botId, revision) ||
+                bot.optLong("id") != botId || bot.optString("credential_revision") != revision ||
+                chat.optLong("id") != chatId) throw ApiException("ההקשר השתנה. יש לפתוח את הפעולה מחדש")
+        }
+        fun inspect(): BanReview {
+            checkContext()
+            return reviewBan(api(bot), botId, chatId, id, release)
+        }
+        bgTask {
+            val shown = inspect()
+            post {
+                if (banRequest !== request || !store.isCurrent(bot)) return@post
+                var confirmed = false
+                dialog(shown.action, form(tv(shown.summary(), 16f, INK)),
+                    if (release) "שחרר חסימה" else "חסום משתמש", sensitive = true) {
+                    if (!confirmed) {
+                        confirmed = true
+                        bgTask {
+                            if (inspect() != shown) throw ApiException("פרטי הפעולה השתנו. יש לבדוק אותם מחדש")
+                            val params = JSONObject().put("chat_id", chatId).put("user_id", id)
+                            if (release) params.put("only_if_banned", true)
+                            checkContext()
+                            api(bot).callBool(if (release) "unbanChatMember" else "banChatMember", params)
+                            if (release) "החסימה הוסרה" else "המשתמש נחסם"
+                        }
+                    }
+                }
+            }
+            null
+        }
+    }
+
+    private fun confirmRestriction(bot: JSONObject, chat: JSONObject, id: Long, release: Boolean) {
+        if (currentBot !== bot || (currentChat != null && currentChat !== chat)) return
+        val request = Any()
+        banRequest = request
+        val botId = bot.getLong("id")
+        val chatId = chat.getLong("id")
+        val revision = bot.getString("credential_revision")
+        fun checkContext() {
+            if (banRequest !== request || !store.isCurrentCredential(botId, revision) ||
+                store.chats(botId).none { it.optLong("id") == chatId })
+                throw ApiException("ההקשר השתנה. יש לפתוח את הפעולה מחדש")
+        }
+        fun inspect(): RestrictionReview {
+            checkContext()
+            return reviewRestriction(api(bot), botId, chatId, id, release)
+        }
+        bgTask {
+            val shown = inspect()
+            // Validate the expiry before showing the dialog, and again immediately before writing.
+            shown.payload()
+            post {
+                if (banRequest !== request || !store.isCurrent(bot)) return@post
+                var confirmed = false
+                dialog(shown.action, form(tv(shown.summary(), 16f, INK)),
+                    if (release) "אפס הגבלות" else "השתק משתמש", sensitive = true) {
+                    if (!confirmed) {
+                        confirmed = true
+                        bgTask {
+                            if (inspect() != shown) throw ApiException("פרטי ההגבלות השתנו. יש לבדוק אותם מחדש")
+                            val params = shown.payload()
+                            checkContext()
+                            api(bot).callBool("restrictChatMember", params)
+                            if (release) "ההגבלות אופסו" else "המשתמש הושתק"
+                        }
+                    }
+                }
+            }
+            null
+        }
+    }
+
     private fun restrictDialog(bot: JSONObject, chat: JSONObject, access: ChatAccess, mute: Boolean) {
+        val screen = root
         val uid = input("מזהה משתמש", type = InputType.TYPE_CLASS_NUMBER)
         dialog(if (mute) "השתקה / שחרור" else "חסימה / שחרור", form(uid), "המשך") {
             val id = uid.text.toString().toLongOrNull()?.takeIf { it > 0 } ?: throw ApiException("נדרש מזהה משתמש חיובי")
-            fun run(release: Boolean) = bgTask {
-                val op = if (mute) ChatOp.RESTRICT else if (release) ChatOp.UNBAN else ChatOp.BAN
-                requireOp(bot, chat, op)
-                val params = JSONObject().put("chat_id", chat.optLong("id")).put("user_id", id)
-                if (mute) {
-                    val permissions = JSONObject()
-                    val sendFields = SendKind.entries.map { it.permission } +
-                        listOf("can_add_web_page_previews")
-                    val other = listOf("can_edit_tag", "can_change_info", "can_invite_users", "can_pin_messages", "can_manage_topics")
-                    val client = api(bot)
-                    // Preserve non-messaging rights while muting. Sending all true on release resets the override.
-                    val existing = if (release) null else client.callObj("getChatMember", params)
-                    val full = if (release) null else client.callObj("getChat", JSONObject().put("chat_id", chat.optLong("id")))
-                    val baseline = if (existing?.optString("status") == "restricted") existing else full?.optJSONObject("permissions")
-                    sendFields.forEach { permissions.put(it, release) }
-                    other.forEach { permissions.put(it, release || baseline?.optBoolean(it) == true) }
-                    client.callBool("restrictChatMember", params.put("permissions", permissions).put("use_independent_chat_permissions", true))
-                } else api(bot).callBool(if (release) "unbanChatMember" else "banChatMember",
-                    if (release) params.put("only_if_banned", true) else params)
-                if (release) "שוחרר" else "בוצע"
+            fun run(release: Boolean) {
+                if (!mute) {
+                    if (root === screen) confirmBan(bot, chat, id, release)
+                    return
+                }
+                if (root === screen) confirmRestriction(bot, chat, id, release)
             }
             val items = mutableListOf<Pair<String, () -> Unit>>((if (mute) "השתק" else "חסום") to { run(false) })
-            if (mute) items.add("אפס הגבלות אישיות לברירת המחדל" to {
-                menu("לאפס את כל ההגבלות האישיות של המשתמש?", listOf("כן, אפס" to { run(true) }))
-            }) else if (access.allows(ChatOp.UNBAN)) items.add("שחרר חסימה" to { run(true) })
+            if (mute) items.add("אפס הגבלות אישיות לברירת המחדל" to { run(true) }) else if (access.allows(ChatOp.UNBAN)) items.add("שחרר חסימה" to { run(true) })
             menu("מה לעשות?", items)
         }
     }
 
-    private fun promotionRights(kind: ChatKind) = listOf(
-        "can_manage_chat" to "ניהול הצ'אט", "can_delete_messages" to "מחיקת הודעות",
-        "can_manage_video_chats" to "ניהול שיחות וידאו", "can_restrict_members" to "חסימה והגבלה",
-        "can_promote_members" to "קידום מנהלים", "can_change_info" to "שינוי מידע", "can_invite_users" to "הזמנת משתמשים",
-        "can_post_stories" to "פרסום סטוריז", "can_edit_stories" to "עריכת סטוריז", "can_delete_stories" to "מחיקת סטוריז"
-    ) + if (kind == ChatKind.CHANNEL) listOf("can_post_messages" to "פרסום בערוץ", "can_edit_messages" to "עריכה והצמדה",
-        "can_manage_direct_messages" to "ניהול הודעות ישירות") else listOf("can_pin_messages" to "הצמדת הודעות",
-        "can_manage_topics" to "ניהול נושאים", "can_manage_tags" to "ניהול תגיות")
+    private fun editAdministrator(bot: JSONObject, chat: JSONObject, userId: Long, kind: ChatKind, demote: Boolean) {
+        val botId = bot.getLong("id")
+        val chatId = chat.getLong("id")
+        val revision = bot.getString("credential_revision")
+        val request = Any()
+        adminRequest = request
+        fun checkContext() {
+            if (adminRequest !== request || !store.isCurrentCredential(botId, revision) ||
+                store.chats(botId).none { it.optLong("id") == chatId })
+                throw ApiException("ההקשר השתנה. יש לפתוח את הפעולה מחדש")
+        }
+        fun inspect(): AdminReview {
+            checkContext()
+            return reviewAdmin(api(bot), botId, chatId, userId, kind).also { checkContext() }
+        }
+        fun present(review: AdminReview, changed: Boolean) {
+            if (adminRequest !== request || !store.isCurrent(bot)) return
+            val warning = if (changed) "הפרטים השתנו. הפעולה בוטלה והנתונים רועננו. יש לבדוק מחדש.\n\n" else ""
+            val summary = warning + review.identities + "\n\nהרשאות קיימות\n" + review.existing
+            fun confirm(changes: Map<String, Boolean>) {
+                val description = if (demote) "\n\nכל הרשאות הניהול יוסרו." else {
+                    val added = review.labels(changes.filterValues { it }.keys)
+                    val removed = review.labels(changes.filterValues { !it }.keys)
+                    buildString {
+                        if (added.isNotEmpty()) append("\n\nהרשאות שיתווספו\n").append(added)
+                        if (removed.isNotEmpty()) append("\n\nהרשאות שיוסרו\n").append(removed)
+                        append("\n\nיתר ההרשאות ומצב האנונימיות יישמרו.")
+                    }
+                }
+                var confirmed = false
+                dialog(if (demote) "הסרה מניהול" else "אישור שינוי הרשאות",
+                    form(tv(summary + description, 16f, INK)), if (demote) "הסר מניהול" else "שמור שינויים",
+                    sensitive = true) {
+                    if (confirmed || adminRequest !== request) return@dialog
+                    confirmed = true
+                    bgTask {
+                        val fresh = inspect()
+                        if (fresh != review) {
+                            post { present(fresh, changed = true) }
+                            return@bgTask null
+                        }
+                        val data = if (demote) fresh.demotionPayload() else fresh.editPayload(changes)
+                        checkContext()
+                        api(bot).callBool("promoteChatMember", data)
+                        if (demote) "המנהל הוסר מניהול" else "הרשאות המנהל עודכנו"
+                    }
+                }
+            }
+            if (demote) {
+                confirm(emptyMap())
+                return
+            }
+            if (review.ungrantable.isNotEmpty()) {
+                val reason = "לבוט אין הרשאה לשמר את הזכויות הבאות ולכן העריכה חסומה"
+                AlertDialog.Builder(this).setCustomTitle(menuTitle("לא ניתן לערוך הרשאות"))
+                    .setMessage("$summary\n\n$reason\n" + review.labels(review.ungrantable))
+                    .setPositiveButton("סגור", null).create().present()
+                return
+            }
+            val list = form(tv(summary, 15f, INK),
+                tv("בחירת הרשאות", 17f, TEAL, true),
+                tv("אפשר לשנות רק זכויות שיש לבוט. ניהול הצ׳אט ואנונימיות נשמרים. הסרה מניהול היא פעולה נפרדת.", 14f, MUTED))
+            val boxes = review.fields.mapValues { (key, label) ->
+                CheckBox(this).apply {
+                    text = label
+                    textSize = 16f
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(48)
+                    isSaveEnabled = false
+                    isChecked = review.target.rights.getValue(key)
+                    isEnabled = review.changeable(key)
+                    setTextColor(if (isEnabled) INK else MUTED)
+                    buttonTintList = ColorStateList.valueOf(if (isEnabled) TEAL else MUTED)
+                    list.addView(this, LinearLayout.LayoutParams(-1, -2))
+                }
+            }
+            var reviewed = false
+            dialog("עריכת הרשאות מנהל", list, "בדיקת שינויים", sensitive = true) {
+                if (reviewed || adminRequest !== request) return@dialog
+                val changes = boxes.mapValues { it.value.isChecked }.filter { (key, value) ->
+                    review.target.rights[key] != value
+                }
+                review.editPayload(changes)
+                reviewed = true
+                confirm(changes)
+            }
+        }
+        bgTask {
+            val review = inspect()
+            post { present(review, changed = false) }
+            null
+        }
+    }
 
     private fun promoteDialog(bot: JSONObject, chat: JSONObject) {
         val uid = input("מזהה משתמש", type = InputType.TYPE_CLASS_NUMBER)
+        val owner = draft
+        val request = Any()
+        adminRequest = request
+        val botId = bot.getLong("id")
+        val chatId = chat.getLong("id")
+        val revision = bot.getString("credential_revision")
+        fun checkContext() {
+            if (adminRequest !== request || !store.isCurrentCredential(botId, revision) ||
+                store.chats(botId).none { it.optLong("id") == chatId })
+                throw ApiException("ההקשר השתנה. יש לפתוח את הפעולה מחדש")
+        }
+        fun active() = adminRequest === request && draft === owner && currentBot === bot &&
+            store.isCurrent(bot) && !isFinishing && !isDestroyed
         dialog("ניהול מנהל", form(uid), "המשך") {
-            val id = uid.text.toString().toLongOrNull()?.takeIf { it > 0 } ?: throw ApiException("נדרש מזהה משתמש חיובי")
+            if (!active()) return@dialog
+            val id = uid.text.toString().toLongOrNull()?.takeIf { it > 0 && it != bot.optLong("id") }
+                ?: throw ApiException("יש להזין מזהה משתמש אחר ותקין")
             val target = root
             bgTask {
+                checkContext()
                 val access = requireOp(bot, chat, ChatOp.PROMOTE)
                 fun params() = JSONObject().put("chat_id", chat.optLong("id")).put("user_id", id)
                 val member = api(bot).callObj("getChatMember", params())
                 val status = member.optString("status")
-                if (status == "creator" || status == "administrator" && !member.optBoolean("can_be_edited"))
+                if (!member.matchesAdminUser(id) || status == "creator" || status == "administrator" && member.opt("can_be_edited") != true)
                     throw ApiException("הבוט אינו יכול לערוך את ההרשאות של המשתמש הזה")
+                fun identity(value: JSONObject): List<Any> {
+                    val user = value.optJSONObject("user")
+                    if (!value.matchesAdminUser(id) || user == null || user.opt("is_bot") !is Boolean ||
+                        (user.opt("first_name") as? String).isNullOrBlank())
+                        throw ApiException("לא ניתן לאמת את זהות המשתמש")
+                    return listOf(userName(user), user.optString("username"), user.getBoolean("is_bot"),
+                        value.keys().asSequence().filter { it != "user" }.associateWith { value.opt(it) })
+                }
+                val shown = identity(member)
+                val user = member.getJSONObject("user")
+                val identities = listOf(managementIdentity("בוט", bot.optString("name"), botId),
+                    managementIdentity(if (access.kind == ChatKind.CHANNEL) "ערוץ" else "קבוצה", chatTitle(chat), chatId),
+                    managementIdentity("משתמש", userName(user), id)).joinToString("\n\n")
                 val all = promotionRights(access.kind)
-                fun save(selected: Set<String>): String {
+                fun promoteNew(selected: Set<String>): String {
+                    checkContext()
+                    if (selected.isEmpty() || status !in setOf("member", "restricted")) throw ApiException("לא נבחרו הרשאות")
                     val fresh = requireOp(bot, chat, ChatOp.PROMOTE)
                     val activeRights = promotionRights(fresh.kind).map { it.first }.toSet()
-                    if (!selected.all { it in activeRights && fresh.hasRight(it) }) throw ApiException("הרשאות הבוט השתנו")
+                    if (fresh.kind != access.kind || !fresh.hasRight("can_manage_chat") ||
+                        !selected.all { it in activeRights && fresh.hasRight(it) })
+                        throw ApiException("הרשאות הבוט השתנו")
                     val current = api(bot).callObj("getChatMember", params())
-                    if (current.optString("status") == "creator" || current.optString("status") == "administrator" && !current.optBoolean("can_be_edited"))
+                    if (!current.matchesAdminUser(id) || current.optString("status") == "creator" || current.optString("status") == "administrator")
                         throw ApiException("המשתמש אינו ניתן לעריכה")
-                    if (current.optString("status") != status ||
-                        status == "restricted" && !current.optBoolean("is_member"))
+                    if (identity(current) != shown || current.optString("status") != status ||
+                        status == "restricted" && current.opt("is_member") != true)
                         throw ApiException("מעמד המשתמש השתנה. יש לפתוח את התפריט מחדש.")
-                    val payload = params().put("is_anonymous", selected.isNotEmpty() && current.optBoolean("is_anonymous"))
-                    activeRights.forEach { key -> payload.put(key, key in selected) }
+                    // New appointments never inherit an unselected right from the member response.
+                    val payload = params().put("is_anonymous", false)
+                    activeRights.forEach { key -> payload.put(key, key == "can_manage_chat" || key in selected) }
                     payload.put("can_send_welcome_messages", false)
+                    checkContext()
                     if (!api(bot).callBool("promoteChatMember", payload)) throw ApiException("טלגרם לא אישרה את השינוי")
                     return "נשמר"
                 }
                 post {
-                    if (root !== target) return@post
+                    if (root !== target || !active()) return@post
                     val items = mutableListOf<Pair<String, () -> Unit>>()
-                    // Do not silently replace an existing administrator's selected rights.
-                    if (status == "member" || status == "restricted" && member.optBoolean("is_member")) {
+                    if (access.hasRight("can_manage_chat") &&
+                        (status == "member" || status == "restricted" && member.opt("is_member") == true)) {
                         val grantable = all.filter { access.hasRight(it.first) }
                         items.add("קדם עם הרשאות נבחרות" to {
                             val checked = BooleanArray(grantable.size)
                             AlertDialog.Builder(this).setTitle("בחר הרשאות")
                                 .setMultiChoiceItems(grantable.map { it.second }.toTypedArray(), checked) { _, i, isChecked -> checked[i] = isChecked }
-                                .setNegativeButton("ביטול", null).setPositiveButton("קדם") { _, _ ->
+                                .setNegativeButton("ביטול", null).setPositiveButton("המשך לאישור") { _, _ ->
                                     val selected = grantable.filterIndexed { i, _ -> checked[i] }.map { it.first }.toSet()
-                                    if (selected.isNotEmpty()) bgTask { save(selected) } else toast("לא נבחרו הרשאות")
+                                    if (!active()) return@setPositiveButton
+                                    if (selected.isEmpty()) {
+                                        toast("לא נבחרו הרשאות")
+                                    } else {
+                                        val labels = grantable.filter { it.first in selected }.joinToString(" · ") { it.second }
+                                        var confirmed = false
+                                        dialog("אישור קידום מנהל", form(tv(identities + "\n\nהרשאות שיינתנו: $labels" +
+                                            "\nכל הרשאת מנהל כוללת גם ניהול בסיסי של הצ׳אט.")), "קדם מנהל", true) {
+                                            if (!confirmed && active()) {
+                                                confirmed = true
+                                                bgTask { promoteNew(selected) }
+                                            }
+                                        }
+                                    }
                                 }.create().present()
                         })
                     }
                     if (status == "administrator") {
-                        items.add("הורד מניהול" to { menu("להסיר את הרשאות המנהל?", listOf("כן, הסר" to { bgTask { save(emptySet()) } })) })
+                        items.add("עריכת הרשאות מנהל" to {
+                            if (active()) editAdministrator(bot, chat, id, access.kind, demote = false)
+                        })
+                        items.add("הורד מניהול" to {
+                            if (active()) editAdministrator(bot, chat, id, access.kind, demote = true)
+                        })
                         if (access.kind == ChatKind.SUPERGROUP) items.add("כותרת מנהל מותאמת" to {
-                            val title = input("כותרת")
-                            dialog("כותרת מנהל", form(title)) {
-                                val value = title.text.toString()
-                                bgTask {
-                                    requireOp(bot, chat, ChatOp.PROMOTE)
-                                    val fresh = api(bot).callObj("getChatMember", params())
-                                    if (!fresh.optBoolean("can_be_edited")) throw ApiException("המנהל אינו ניתן לעריכה")
-                                    api(bot).callBool("setChatAdministratorCustomTitle", params().put("custom_title", value)); "נשמר"
+                            val title = input("כותרת ללא אימוג׳י, עד 16 תווים")
+                            title.setText(member.optString("custom_title"))
+                            var confirmed = false
+                            dialog("כותרת מנהל", form(tv(identities), tv("כותרת קיימת: " +
+                                member.optString("custom_title").ifBlank { "ללא כותרת" }), title), "שמור כותרת", true) {
+                                if (!confirmed && active()) {
+                                    val value = title.text.toString()
+                                    if (value.codePointCount(0, value.length) > 16)
+                                        throw ApiException("הכותרת יכולה להכיל עד 16 תווים")
+                                    confirmed = true
+                                    bgTask {
+                                        checkContext()
+                                        requireOp(bot, chat, ChatOp.PROMOTE)
+                                        val fresh = api(bot).callObj("getChatMember", params())
+                                        if (identity(fresh) != shown || fresh.opt("status") != "administrator" ||
+                                            fresh.opt("can_be_edited") != true) throw ApiException("פרטי המנהל השתנו")
+                                        checkContext()
+                                        api(bot).callBool("setChatAdministratorCustomTitle", params().put("custom_title", value)); "נשמר"
+                                    }
                                 }
                             }
                         })
@@ -1838,22 +3612,62 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
 
     // ---------- compose extras ----------
-    private fun sendExtra(bot: JSONObject, chat: JSONObject, kind: SendKind, method: String, fields: JSONObject) {
-        val owner = draft
-        if (owner.chatId != chat.optLong("id") || owner.revision != bot.optString("credential_revision")) return
-        val reply = owner.reply
+    private fun extraAccess(bot: JSONObject, owner: Composer, type: ExtraType, params: JSONObject): ChatAccess {
+        val id = bot.getLong("id")
+        fun currentChat() = store.chats(id).firstOrNull { it.optLong("id") == owner.chatId }
+            ?: throw ApiException("הצ׳אט אינו זמין עוד")
+        val chat = currentChat()
+        val access = loadAccess(bot, chat, owner.scope)
+        val current = currentChat()
+        if (!access.canSend(type.kind) || current.optBoolean("bot_blocked"))
+            throw ApiException("לבוט אין הרשאת שליחה מתאימה בצ׳אט")
+        if (chat.optString("type") != current.optString("type") || chat.isForum() != current.isForum())
+            throw ApiException("יעד השליחה השתנה")
+        val reply = params.optJSONObject("reply_parameters")
+        if (owner.threadId > 0 || reply != null) {
+            val messages = store.messages(id, owner.chatId)
+            if (owner.threadId > 0 && messages.none { it.optLong("thread") == owner.threadId })
+                throw ApiException("הנושא אינו זמין עוד")
+            if (reply != null && !reply.has("quote") && messages.none {
+                    it.optLong("thread") == owner.threadId && it.optLong("id") == reply.optLong("message_id")
+                }) throw ApiException("הודעת המקור אינה זמינה עוד")
+        }
+        return access
+    }
+
+    private fun sendExtra(bot: JSONObject, chat: JSONObject, field: ComposerField, reply: JSONObject?,
+                          type: ExtraType, fields: JSONObject) {
+        val owner = field.owner
+        fun current() = !isFinishing && !isDestroyed && field === activeInput && owner === draft &&
+            owner.reply === reply && owner.edit == null && chatSearch == null &&
+            owner.chatId == chat.optLong("id") && owner.revision == bot.optString("credential_revision") &&
+            store.isCurrent(bot) && app.pendingSend(owner) == null
+        if (!current()) {
+            toast("ההודעה לא נשלחה. היעד או מצב השליחה השתנו")
+            return
+        }
         val params = owner.parameters()
         fields.keys().forEach { params.put(it, fields.get(it)) }
-        bgTask {
-            requireSend(bot, chat, kind)
-            val res = api(bot).callObj(method, params)
-            updates.saveMessage(bot, res, outgoing = true, sentThread = owner.threadId)
-            app.finishAttachment(owner, reply)
-            null
+        val submitted = SubmittedMessage(fields.toString(), null, params, type)
+        deliverMessage(bot, chat, field, submitted, params) { exact ->
+            if (!current()) return@deliverMessage
+            var consumed = false
+            val generation = app.warningGeneration
+            val items = mutableListOf<Pair<String, () -> Unit>>("ניסיון חוזר" to {
+                if (!consumed) {
+                    consumed = true
+                    if (current()) deliverMessage(bot, chat, field, submitted, params, prompt = null)
+                    else toast("ההודעה לא נשלחה. היעד או מצב השליחה השתנו")
+                }
+            })
+            if (exact) items.add("הסרת אזהרה ללא שליחה" to {
+                if (current()) reviewWarning(bot, chat, owner, submitted, type.title, generation)
+            })
+            menu("ייתכן שההודעה כבר נשלחה. לשלוח שוב?", items)
         }
     }
 
-    private fun pollDialog(bot: JSONObject, chat: JSONObject) {
+    private fun pollDialog(submit: (JSONObject) -> Unit) {
         val q = input("שאלת הסקר")
         val opts = input("אפשרויות, אחת בכל שורה", multi = true)
         val anon = CheckBox(this).apply { text = "אנונימי"; isChecked = true }
@@ -1870,45 +3684,45 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                 .put("is_anonymous", anon.isChecked)
                 .put("allows_multiple_answers", multi.isChecked)
             if (quiz.isChecked) params.put("type", "quiz").put("correct_option_ids", JSONArray(listOf(0)))
-            sendExtra(bot, chat, SendKind.POLL, "sendPoll", params)
+            submit(params)
         }
     }
 
-    private fun diceMenu(bot: JSONObject, chat: JSONObject) {
+    private fun diceMenu(submit: (JSONObject) -> Unit) {
         menu("שלח", listOf("קובייה", "קליעה למטרה", "כדורסל", "כדורגל", "באולינג", "מכונת מזל")
             .zip(listOf("🎲", "🎯", "🏀", "⚽", "🎳", "🎰")).map { (label, emoji) ->
-            "$emoji $label" to { sendExtra(bot, chat, SendKind.OTHER, "sendDice", JSONObject().put("emoji", emoji)) }
+            "$emoji $label" to { submit(JSONObject().put("emoji", emoji)) }
         })
     }
 
-    private fun locationDialog(bot: JSONObject, chat: JSONObject) {
+    private fun locationDialog(submit: (JSONObject) -> Unit) {
         val numeric = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
         val lat = input("קו רוחב, למשל 31.7767", type = numeric)
         val lon = input("קו אורך, למשל 35.2345", type = numeric)
         dialog("שליחת מיקום", form(lat, lon), "שלח") {
             val latitude = coordinate(lat.text.toString(), 90.0) ?: throw ApiException("קו רוחב חייב להיות בין ‎-90 ל־90")
             val longitude = coordinate(lon.text.toString(), 180.0) ?: throw ApiException("קו אורך חייב להיות בין ‎-180 ל־180")
-            sendExtra(bot, chat, SendKind.TEXT, "sendLocation", JSONObject()
+            submit(JSONObject()
                 .put("latitude", latitude).put("longitude", longitude))
         }
     }
 
-    private fun contactDialog(bot: JSONObject, chat: JSONObject) {
+    private fun contactDialog(submit: (JSONObject) -> Unit) {
         val phone = input("מספר טלפון", type = InputType.TYPE_CLASS_PHONE)
         val name = input("שם פרטי")
         dialog("שליחת איש קשר", form(phone, name), "שלח") {
             if (phone.text.isBlank() || name.text.isBlank()) throw ApiException("יש להזין שם ומספר טלפון")
-            sendExtra(bot, chat, SendKind.TEXT, "sendContact", JSONObject()
+            submit(JSONObject()
                 .put("phone_number", phone.text.toString().trim()).put("first_name", name.text.toString().trim()))
         }
     }
 
-    private fun stickerDialog(bot: JSONObject, chat: JSONObject) {
+    private fun stickerDialog(submit: (JSONObject) -> Unit) {
         val fid = input("מזהה קובץ המדבקה")
         dialog("שליחת מדבקה", form(fid), "שלח") {
             val id = fid.text.toString().trim()
             if (!id.matches(Regex("[A-Za-z0-9_-]+"))) throw ApiException("יש להזין מזהה מדבקה תקין")
-            sendExtra(bot, chat, SendKind.OTHER, "sendSticker", JSONObject().put("sticker", id))
+            submit(JSONObject().put("sticker", id))
         }
     }
 
@@ -2002,7 +3816,9 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             "מחק בוט מהאפליקציה" to {
                 menu("למחוק את הבוט, ההודעות והבקשות מהמכשיר?", listOf("כן, מחק מהמכשיר" to { bgTask {
                     val id = bot.getLong("id")
+                    if (!store.isCurrent(bot)) throw ApiException("הבוט השתנה")
                     store.removeBot(id)
+                    app.schedules.forget(bot.getString("credential_revision"))
                     post {
                         accessByChat.keys.removeAll { it.first == id }
                         if (currentBot == null || currentBot?.optLong("id") == id) showBots()

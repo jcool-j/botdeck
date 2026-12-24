@@ -8,7 +8,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 
-class ApiException(msg: String, val code: Int? = null, val retryAfter: Int? = null) : Exception(msg)
+open class ApiException(msg: String, val code: Int? = null, val retryAfter: Int? = null, val rejected: Boolean = false) : Exception(msg)
 
 // Keep raw protocol details for internal classification only.
 internal fun ApiException.displayMessage(): String = when (code) {
@@ -30,10 +30,11 @@ internal class TelegramApi(
         if (!token.matches(Regex("[0-9]+:[A-Za-z0-9_-]+"))) throw ApiException("פורמט הטוקן אינו תקין")
     }
 
-    private fun request(method: String, timeout: Int, write: (HttpURLConnection) -> Unit): Any {
+    private fun request(method: String, timeout: Int, transfer: DownloadControl? = null, write: (HttpURLConnection) -> Unit): Any {
         try {
             val conn = open(URL("https://api.telegram.org/bot$token/$method"))
             try {
+                transfer?.watch(conn)
                 conn.requestMethod = "POST"
                 conn.instanceFollowRedirects = false
                 conn.useCaches = false
@@ -43,6 +44,7 @@ internal class TelegramApi(
                 write(conn)
                 return parse(conn)
             } finally {
+                transfer?.watch(null)
                 conn.disconnect()
             }
         } catch (_: IOException) {
@@ -51,8 +53,8 @@ internal class TelegramApi(
         }
     }
 
-    fun call(method: String, params: JSONObject = JSONObject()): Any =
-        request(method, if (method == "getUpdates") 40000 else 30000) { conn ->
+    fun call(method: String, params: JSONObject = JSONObject(), transfer: DownloadControl? = null): Any =
+        request(method, if (method == "getUpdates") 40000 else 30000, transfer) { conn ->
             val bytes = params.toString().toByteArray()
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             conn.setFixedLengthStreamingMode(bytes.size)
@@ -68,7 +70,7 @@ internal class TelegramApi(
         (call(method, params) as? Boolean)?.takeIf { it } ?: throw ApiException("טלגרם לא אישרה את הפעולה")
 
     fun upload(method: String, field: String, fileName: String, mime: String, data: InputStream,
-               extra: JSONObject = JSONObject()): JSONObject {
+               extra: JSONObject = JSONObject(), progress: (Int, Boolean) -> Unit = { _, _ -> }): JSONObject {
         val boundary = "----BotDeck${UUID.randomUUID()}"
         val name = fileName.substringAfterLast('/').substringAfterLast('\\')
             .filterNot { it.isISOControl() || it == '"' }.take(200).ifBlank { "file" }
@@ -78,6 +80,8 @@ internal class TelegramApi(
         return request(method, 120000) { conn ->
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             conn.setChunkedStreamingMode(32 * 1024)
+            var total = 0
+            var reported = 0
             conn.outputStream.buffered().use { out ->
                 fun write(s: String) = out.write(s.toByteArray())
                 extra.keys().forEach { key ->
@@ -85,24 +89,30 @@ internal class TelegramApi(
                 }
                 write("--$boundary\r\nContent-Disposition: form-data; name=\"$field\"; filename=\"$name\"\r\nContent-Type: $type\r\n\r\n")
                 val buffer = ByteArray(32 * 1024)
-                var total = 0
                 while (true) {
                     val count = data.read(buffer)
                     if (count < 0) break
                     total += count
                     if (total > maxBytes) throw ApiException("הקובץ גדול מהמותר (${maxBytes / 1048576} מגה־בייט)")
                     out.write(buffer, 0, count)
+                    if (total - reported >= 512 * 1024) {
+                        reported = total
+                        progress(total, false)
+                    }
                 }
                 if (total == 0) throw ApiException("הקובץ ריק")
                 write("\r\n--$boundary--\r\n")
             }
+            progress(total, true)
         } as? JSONObject ?: invalid()
     }
 
-    fun download(media: JSONObject, output: java.io.OutputStream) {
+    fun download(media: JSONObject, output: java.io.OutputStream, control: DownloadControl = DownloadControl()) {
+        control.checkActive()
         checkDownloadSize(media.optLong("size"))
-        val file = callObj("getFile", JSONObject().put("file_id", media.getString("file_id")))
-        val size = file.optLong("file_size", media.optLong("size"))
+        val file = call("getFile", JSONObject().put("file_id", media.getString("file_id")), control) as? JSONObject ?: invalid()
+        control.checkActive()
+        val size = file.optLong("file_size").takeIf { it > 0 } ?: media.optLong("size")
         checkDownloadSize(size)
         val path = file.optString("file_path")
         if (path.split('/').any { it == "." || it == ".." || !it.matches(Regex("[A-Za-z0-9_.-]+")) })
@@ -110,14 +120,16 @@ internal class TelegramApi(
         try {
             val conn = open(URL("https://api.telegram.org/file/bot$token/$path"))
             try {
+                control.watch(conn)
                 conn.instanceFollowRedirects = false
                 conn.useCaches = false
                 conn.connectTimeout = 15000
                 conn.readTimeout = 30000
                 if (conn.responseCode != 200) throw ApiException("הקובץ אינו זמין להורדה")
                 checkDownloadSize(conn.contentLengthLong)
-                conn.inputStream.use { copyDownload(it, output, if (size > 0) size else conn.contentLengthLong) }
+                conn.inputStream.use { copyDownload(it, output, if (size > 0) size else conn.contentLengthLong, control) }
             } finally {
+                control.watch(null)
                 conn.disconnect()
             }
         } catch (_: IOException) {
@@ -139,7 +151,10 @@ internal class TelegramApi(
             val error = json.optInt("error_code", code)
             val retry = json.optJSONObject("parameters")?.optInt("retry_after")?.takeIf { it > 0 }
             val message = retry?.let { "יש להמתין $it שניות לפני ניסיון נוסף" } ?: "$desc ($error)"
-            throw ApiException(message, error, retry)
+            // A proxy error, timeout or malformed body cannot rule out a completed write.
+            val rejected = json.opt("ok") == false && json.opt("error_code") is Number &&
+                error in 400..499 && error != 408 && (success || code == error)
+            throw ApiException(message, error, retry, rejected)
         }
         if (json.isNull("result")) invalid()
         return json.get("result")

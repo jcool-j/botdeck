@@ -28,19 +28,66 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 internal class OfflineApp : BotDeckApp() {
+    val scheduleKey = javax.crypto.KeyGenerator.getInstance("AES").generateKey()
+    override val schedules by lazy {
+        ScheduleQueue(this, cipher = { name -> GcmBotTokenCipher(name) { scheduleKey } })
+    }
+    @Volatile var failRetryStorage = false
+    fun retryCipherForTest(revision: String): BotTokenCipher {
+        check(!failRetryStorage)
+        return GcmBotTokenCipher(revision) { scheduleKey }
+    }
     override val store by lazy {
         Store(this, object : BotTokenCipher {
             override fun encrypt(botId: Long, token: String) = "fixture-box"
             override fun decrypt(botId: Long, box: String) = "7:fixture"
-        })
+        }, retryCipherFactory = ::retryCipherForTest)
     }
     val accesses = AtomicInteger()
+    val adminLoads = AtomicInteger()
     var protectChat = false
     val downloads = AtomicInteger()
+    var moderation = false
+    @Volatile var panelMember: JSONObject? = null
+    @Volatile var adminTarget: JSONObject? = null
+    @Volatile var panelChat: JSONObject? = null
+    @Volatile var restrictRight = true
+    @Volatile var memberId = 42L
+    @Volatile var memberStatus = "member"
+    val memberChecks = AtomicInteger()
+    val moderationWrites = java.util.concurrent.CopyOnWriteArrayList<Pair<String, JSONObject>>()
+    @Volatile var downloadBytes = "abc".toByteArray()
+    @Volatile var holdDownload = false
+    @Volatile var failDownload = false
+    val releaseDownload = CountDownLatch(1)
+    val disconnected = AtomicInteger()
+
+    private fun fileStream(): java.io.InputStream = object : java.io.ByteArrayInputStream(downloadBytes) {
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+            if (pos > 0) {
+                if (holdDownload) releaseDownload.await(10, TimeUnit.SECONDS)
+                if (failDownload) throw java.io.IOException("fixture-private")
+            }
+            return super.read(bytes, offset, if (pos == 0) minOf(length, 1) else length)
+        }
+    }
     val sentBodies = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
     val uploads = java.util.concurrent.CopyOnWriteArrayList<String>()
+    @Volatile var holdUpload = false
+    @Volatile var uploadFailure: String? = null
+    @Volatile var holdAccess = false
+    val accessStarted = CountDownLatch(1)
+    val releaseAccess = CountDownLatch(1)
+    val releaseUpload = CountDownLatch(1)
     val polls = AtomicInteger()
+    val textWrites = AtomicInteger()
+    val uploadWrites = AtomicInteger()
+    val extraWrites = AtomicInteger()
+    val extraBodies = java.util.concurrent.CopyOnWriteArrayList<Pair<String, JSONObject>>()
+    @Volatile var denyMembership = false
     val sends = AtomicInteger()
+    @Volatile var offline = false
+    @Volatile var sendFailure: String? = null
     val sending = CountDownLatch(1)
     val releaseSend = CountDownLatch(1)
     val polling = CountDownLatch(1)
@@ -50,11 +97,23 @@ internal class OfflineApp : BotDeckApp() {
         object : HttpURLConnection(target) {
             override fun connect() = Unit
             override fun usingProxy() = false
-            override fun disconnect() = Unit
+            override fun disconnect() {
+                if (target.path.endsWith("test.pdf")) {
+                    disconnected.incrementAndGet()
+                    releaseDownload.countDown()
+                }
+            }
             override fun getResponseCode() = 200
             private val body = ByteArrayOutputStream()
-            override fun getOutputStream() = body
-            override fun getInputStream() = when (target.path.substringAfterLast('/')) {
+            override fun getOutputStream(): java.io.OutputStream {
+                if (target.path.endsWith("/sendPhoto")) uploadWrites.incrementAndGet()
+                if (target.path.endsWith("/sendMessage") || target.path.endsWith("/editMessageText"))
+                    textWrites.incrementAndGet()
+                if (ExtraType.entries.any { target.path.endsWith("/" + it.method) }) extraWrites.incrementAndGet()
+                return body
+            }
+            override fun getInputStream(): java.io.InputStream =
+                if (target.path.endsWith("test.pdf")) fileStream() else when (target.path.substringAfterLast('/')) {
                 "getUpdates" -> {
                     polls.incrementAndGet()
                     polling.countDown()
@@ -63,27 +122,80 @@ internal class OfflineApp : BotDeckApp() {
                 }
                 "getChat" -> {
                     accesses.incrementAndGet()
-                    if (JSONObject(body.toString("UTF-8")).optLong("chat_id") == -100L)
-                        """{"ok":true,"result":{"id":-100,"type":"supergroup","is_forum":true}}"""
+                    if (holdAccess) {
+                        accessStarted.countDown()
+                        releaseAccess.await(10, TimeUnit.SECONDS)
+                    }
+                    if (offline) throw java.io.IOException("private")
+                    if (panelChat != null) JSONObject().put("ok", true).put("result", panelChat).toString()
+                    else if (JSONObject(body.toString("UTF-8")).optLong("chat_id") == -100L)
+                        """{"ok":true,"result":{"id":-100,"title":"פורום","type":"supergroup","is_forum":true}}"""
                     else """{"ok":true,"result":{"id":22,"type":"private","has_protected_content":$protectChat}}"""
                 }
-                "getChatMember" -> """{"ok":true,"result":{"status":"member"}}"""
+                "getChatAdministrators" -> {
+                    adminLoads.incrementAndGet()
+                    check(JSONObject(body.toString("UTF-8")).getLong("chat_id") == -100L)
+                    """{"ok":true,"result":[{"status":"administrator","user":{"id":80,"first_name":"מנהל","username":"TeamAdmin"}},
+                        {"status":"administrator","is_anonymous":true,"user":{"id":81,"first_name":"מוסתר"}}]}"""
+                }
+                "getChatMember" -> if (panelMember != null) {
+                    val request = JSONObject(body.toString("UTF-8"))
+                    val result = when (request.getLong("user_id")) {
+                        7L -> panelMember
+                        42L -> {
+                            check(request.getLong("chat_id") == -100L)
+                            memberChecks.incrementAndGet()
+                            requireNotNull(adminTarget)
+                        }
+                        else -> error("Unexpected member")
+                    }
+                    JSONObject().put("ok", true).put("result", result).toString()
+                } else if (denyMembership) """{"ok":true,"result":{"status":"left","user":{"id":7,"is_bot":true}}}"""
+                else if (!moderation) {
+                    val uid = JSONObject(body.toString("UTF-8")).getLong("user_id")
+                    """{"ok":true,"result":{"status":"member","user":{"id":$uid,"is_bot":true}}}"""
+                }
+                else if (JSONObject(body.toString("UTF-8")).getLong("user_id") == 7L)
+                    """{"ok":true,"result":{"status":"administrator","can_restrict_members":$restrictRight,"user":{"id":7,"is_bot":true,"first_name":"Fixture"}}}"""
+                else {
+                    memberChecks.incrementAndGet()
+                    """{"ok":true,"result":{"status":"$memberStatus","user":{"id":$memberId,"is_bot":false,"first_name":"דנה"}}}"""
+                }
+                "banChatMember", "unbanChatMember", "unpinAllChatMessages", "promoteChatMember", "restrictChatMember", "setChatAdministratorCustomTitle" -> {
+                    moderationWrites.add(target.path.substringAfterLast('/') to JSONObject(body.toString("UTF-8")))
+                    """{"ok":true,"result":true}"""
+                }
                 "getFile" -> {
                     downloads.incrementAndGet()
-                    """{"ok":true,"result":{"file_path":"documents/test.pdf","file_size":3}}"""
+                    """{"ok":true,"result":{"file_path":"documents/test.pdf","file_size":${downloadBytes.size}}}"""
                 }
-                "test.pdf" -> "abc"
                 "sendPhoto" -> {
-                    uploads.add(body.toString("UTF-8"))
-                    """{"ok":true,"result":{"message_id":6,"chat":{"id":22},"photo":[]}}"""
+                    val multipart = body.toString("UTF-8")
+                    uploads.add(multipart)
+                    if (holdUpload) releaseUpload.await(10, TimeUnit.SECONDS)
+                    if (uploadFailure == "disconnect") throw java.io.IOException("private")
+                    uploadFailure ?: if (multipart.contains("name=\"chat_id\"\r\n\r\n-100\r\n"))
+                        """{"ok":true,"result":{"message_id":56,"chat":{"id":-100,"type":"supergroup","is_forum":true},"photo":[]}}"""
+                    else """{"ok":true,"result":{"message_id":6,"chat":{"id":22},"photo":[]}}"""
                 }
-                "sendMessage" -> {
+                "sendPoll", "sendDice", "sendLocation", "sendContact", "sendSticker" -> {
+                    val params = JSONObject(body.toString("UTF-8"))
+                    extraBodies.add(target.path.substringAfterLast('/') to params)
+                    releaseSend.await(10, TimeUnit.SECONDS)
+                    if (sendFailure == "disconnect") throw java.io.IOException("private")
+                    sendFailure ?: if (params.optLong("chat_id") == -100L)
+                        """{"ok":true,"result":{"message_id":65,"chat":{"id":-100,"type":"supergroup","is_forum":true},
+                            "message_thread_id":20,"is_topic_message":true,"dice":{"emoji":"🎲","value":4}}}"""
+                    else """{"ok":true,"result":{"message_id":65,"chat":{"id":22,"type":"private"}}}"""
+                }
+                "sendMessage", "editMessageText" -> {
                     val params = JSONObject(body.toString("UTF-8"))
                     sentBodies.add(params)
                     sends.incrementAndGet()
                     sending.countDown()
                     releaseSend.await(10, TimeUnit.SECONDS)
-                    if (params.optLong("chat_id") == -100L)
+                    if (sendFailure == "disconnect") throw java.io.IOException("private")
+                    sendFailure ?: if (params.optLong("chat_id") == -100L)
                         """{"ok":true,"result":{"message_id":55,"chat":{"id":-100,"type":"supergroup","is_forum":true},"text":"reply"}}"""
                     else """{"ok":true,"result":{"message_id":3,"chat":{"id":22},"text":"fixture"}}"""
                 }
@@ -137,6 +249,7 @@ class MainActivityTest {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         fun views() = controller.get().window.decorView.tree()
         fun clickRow(label: String) {
+            shadowOf(Looper.getMainLooper()).idleFor(40, TimeUnit.MILLISECONDS)
             val row = views().filterIsInstance<TextView>().first { it.text.toString() == label }
             generateSequence<View>(row) { it.parent as? View }.first { it.isClickable }.performClick()
         }
@@ -178,10 +291,11 @@ class MainActivityTest {
                 JSONObject("""{"id":23,"type":"private","first_name":"Other"}""")))
         }
         addBot(7, "Fixture", "7:fixture")
-        if (scenario == "switch") addBot(8, "Second", "8:fixture")
+        if (scenario == "switch" || scenario == "inFlightSwitch") addBot(8, "Second", "8:fixture")
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         fun views() = controller.get().window.decorView.tree()
         fun row(label: String) {
+            shadowOf(Looper.getMainLooper()).idleFor(40, TimeUnit.MILLISECONDS)
             val text = views().filterIsInstance<TextView>().first { it.text.toString() == label }
             generateSequence<View>(text) { it.parent as? View }.first { it.isClickable }.performClick()
         }
@@ -217,14 +331,38 @@ class MainActivityTest {
             if (scenario == "cancel") callback.invoke(controller.get(), picker.requestCode, Activity.RESULT_CANCELED, null)
             callback.invoke(controller.get(), picker.requestCode, Activity.RESULT_OK, result)
             shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(app.uploads.isEmpty())
+            if (scenario == "rotate" || scenario == "inFlightSwitch")
+                awaitUi { ShadowAlertDialog.getLatestAlertDialog()?.isShowing == true }
             if (scenario == "rotate") {
+                val confirm = ShadowAlertDialog.getLatestAlertDialog()
+                assertTrue(confirm.isShowing)
+                confirm.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
                 awaitUi { app.store.messages(7, 22).isNotEmpty() }
                 val multipart = app.uploads.single()
                 assertTrue(multipart.contains("name=\"chat_id\"\r\n\r\n22\r\n"))
                 assertTrue(multipart.contains("name=\"photo\""))
                 assertTrue(multipart.contains("fixture-pixels"))
+            } else if (scenario == "inFlightSwitch") {
+                val oldBot = app.store.bots().first { it.optLong("id") == 7L }
+                val original = Composer(oldBot.getString("credential_revision"), 22)
+                app.holdUpload = true
+                app.uploadFailure = "disconnect"
+                ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+                awaitUi { app.uploads.size == 1 }
+                back(); back(); row("Second"); row("Chat")
+                awaitUi { views().filterIsInstance<EditText>().single().isEnabled }
+                val field = views().filterIsInstance<EditText>().single()
+                field.setText("טיוטה של בוט אחר")
+                assertTrue(views().first { it.contentDescription == "צרף או בחר אפשרות שליחה" }.isEnabled)
+                app.releaseUpload.countDown()
+                awaitUi { app.pendingSend(original) == null }
+                assertEquals("טיוטה של בוט אחר", field.text.toString())
+                assertFalse(views().filterIsInstance<TextView>().any { it.text.contains("ייתכן שהקובץ") })
+                assertEquals(1, app.uploads.size)
             } else {
                 awaitUi { views().filterIsInstance<EditText>().single().isEnabled }
+                assertFalse(ShadowAlertDialog.getLatestAlertDialog()?.isShowing == true)
                 assertTrue(app.uploads.isEmpty())
                 assertTrue(app.store.messages(7, 22).isEmpty())
             }
@@ -233,6 +371,7 @@ class MainActivityTest {
         } finally {
             app.store.removeBot(7)
             app.store.removeBot(8)
+            app.releaseUpload.countDown()
             app.releasePoll.countDown()
             controller.pause().stop().destroy()
         }
@@ -240,6 +379,7 @@ class MainActivityTest {
 
     @Test fun rotatedPickerPreservesPhotoAndChat() = exercisePicker("rotate")
     @Test fun cancelledPickerRejectsLateResult() = exercisePicker("cancel")
+    @Test fun lateUploadDoesNotChangeAnotherBotWithSameChatId() = exercisePicker("inFlightSwitch")
     @Test fun pickerRejectsDifferentBotWithSameChatId() = exercisePicker("switch")
     @Test fun pickerRejectsDifferentChat() = exercisePicker("other")
     @Test fun pickerRejectsReplacedCredential() = exercisePicker("replace")

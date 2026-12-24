@@ -153,6 +153,17 @@ internal class BotUpdates(
             .put("raw_text", msg.optString("text"))
             .put("reply_to", msg.optJSONObject("reply_to_message")?.optLong("message_id") ?: 0)
         rec.replySource(msg)
+        if (rec.optBoolean("outgoing")) {
+            // Retain only ranges and IDs for editing, never the full user object from an entity.
+            val links = mentionLinks(rec.optString("raw_text"), msg.optJSONArray("entities"))
+            if (links.isNotEmpty()) rec.put("mention_links", JSONArray(links.map { it.entity() }))
+        } else if (chat.optString("type") in setOf("group", "supergroup")) {
+            val sender = msg.optJSONObject("from")
+            if (msg.has("sender_chat") || sender?.optBoolean("is_bot") == true) rec.put("non_user_sender", true)
+            else if (!rec.optBoolean("protected") && !rec.optBoolean("service")) {
+                sender?.optString("username")?.takeIf { it.isNotBlank() }?.let { rec.put("from_username", it) }
+            }
+        }
         if (threadId > 0) {
             rec.put("thread", threadId)
             val name = msg.optJSONObject("forum_topic_created")?.optString("name")
@@ -160,11 +171,25 @@ internal class BotUpdates(
             if (!name.isNullOrBlank()) rec.put("topic_name", name).put("text", "נושא: $name")
         }
         if (!rec.optBoolean("outgoing")) incomingMedia(msg)?.let { rec.put("media", it) }
-        val idx = msgs.indexOfFirst { it.optLong("id") == rec.optLong("id") && it.optLong("id") != 0L }
+        val id = rec.optLong("id")
+        val idx = if (id > 0) msgs.indexOfFirst { it.optLong("id") == id } else -1
         if (idx >= 0) {
-            if (msgs[idx].optBoolean("outgoing")) rec.put("outgoing", true)
+            val original = msgs[idx]
+            // Edits replace the original row. Neither edit_date nor receipt time
+            // changes its position, including an edit missing its topic or date.
+            if (original.optBoolean("outgoing")) rec.put("outgoing", true)
+            if (original.optLong("date") > 0) rec.put("date", original.getLong("date"))
+            if (original.optLong("thread") > 0) rec.put("thread", original.getLong("thread"))
+            if (rec.optLong("date") <= 0) {
+                for (key in listOf("saved_at", "retention_start")) {
+                    if (original.has(key)) rec.put(key, original.getLong(key))
+                }
+            }
             msgs[idx] = rec
-        } else msgs.add(rec)
+        } else {
+            if (rec.optLong("date") <= 0) rec.put("saved_at", store.receivedAt())
+            msgs.add(rec)
+        }
         store.saveMessages(botId, chatId, msgs)
         if (notify) changed(botId, chatId, false)
     }

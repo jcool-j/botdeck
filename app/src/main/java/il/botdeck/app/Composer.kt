@@ -8,11 +8,26 @@ import java.net.URI
 internal class Composer(val revision: String, val chatId: Long, val threadId: Long = 0) {
     var text = ""
     var reply: JSONObject? = null
+    var mentions = emptyList<MentionLink>()
+    var editMentions = emptyList<MentionLink>()
     var editText = ""
     var edit: JSONObject? = null
     var parseMode: String? = null
     var silent = false
-    var sending = false
+    val scope = SendScope(revision, chatId, threadId)
+    val writing = FieldPosition()
+    var editing = FieldPosition()
+    val position get() = if (edit == null) writing else editing
+    var deliveryNotice: String? = null
+    var chosenFile: ChosenFile? = null
+
+    fun recordUpload(result: UploadResult) {
+        deliveryNotice = result.label
+    }
+    // One local return point per active credential/chat/topic, never sent to Telegram.
+    var returnMessageId: Long? = null
+    val window = MessageWindow()
+    var inChatSearch: ChatSearchState? = null
 
     fun parameters(): JSONObject = messageParameters(chatId, silent, reply?.optLong("id") ?: 0, reply?.optJSONObject("selection")).withThread(threadId)
 }

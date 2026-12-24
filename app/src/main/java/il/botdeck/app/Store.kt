@@ -14,14 +14,52 @@ internal fun chatSummary(chat: JSONObject): JSONObject = JSONObject().apply {
     chatFields.forEach { key -> if (!chat.isNull(key)) put(key, chat.get(key)) }
 }
 
+// A chat is one timeline, including all its forum topics. Sorting is stable: local
+// events without a Telegram ID follow numbered messages in the same second.
+private fun JSONObject.messageTime(): Long = optLong("date").takeIf { it > 0 }
+    ?: optLong("saved_at").coerceAtLeast(0L)
+
+private val chronological = Comparator<JSONObject> { a, b ->
+    val byTime = a.messageTime().compareTo(b.messageTime())
+    if (byTime != 0) byTime else {
+        val left = a.optLong("id")
+        val right = b.optLong("id")
+        when {
+            left > 0 && right > 0 -> left.compareTo(right)
+            left > 0 -> -1
+            right > 0 -> 1
+            else -> 0
+        }
+    }
+}
+
+internal fun orderedHistory(rows: List<JSONObject>): List<JSONObject> {
+    // Avoid allocating a sorted copy for a normal read or an in-order append.
+    for (i in 1 until rows.size) {
+        if (chronological.compare(rows[i - 1], rows[i]) > 0) return rows.sortedWith(chronological)
+    }
+    return rows
+}
+
 /** Local bot identities, encrypted credentials, discovered chats, messages and join requests. */
 class Store internal constructor(
     ctx: Context,
     private val tokenCipher: BotTokenCipher = GcmBotTokenCipher(),
     private val clock: () -> PollTime = { PollTime(System.currentTimeMillis(), SystemClock.elapsedRealtime()) },
+    retryCipherFactory: (String) -> BotTokenCipher = ::retryCipher,
     private val persistUpdate: (SharedPreferences.Editor) -> Boolean = { it.commit() }
 ) {
     private val prefs = ctx.getSharedPreferences("botdeck", Context.MODE_PRIVATE)
+    internal val retryLedger by lazy { RetryLedger(ctx, retryCipherFactory) }
+
+    // Serialize retirement with claiming a send. A delayed response can only
+    // remove its own fingerprint and can never restore a retired revision.
+    internal fun claimSend(botId: Long, scope: SendScope, message: SubmittedMessage, confirmed: Boolean) =
+        synchronized(this) {
+            if (!isCurrentCredential(botId, scope.credential)) throw ApiException("חיבור הבוט השתנה")
+            if (message.isUpload) requireUploadChat(botId, scope)
+            retryLedger.begin(scope, message, confirmed)
+        }
 
     init {
         // Compact legacy chat records once, without rewriting a malformed list as an empty one.
@@ -58,7 +96,16 @@ class Store internal constructor(
         } catch (_: Exception) { false }
     }
 
-    @Synchronized fun bots(): MutableList<JSONObject> = readList("bots").onEach { bot ->
+    @Synchronized fun bots(): MutableList<JSONObject> = readList("bots").onEach(::unlock)
+
+    @Synchronized fun credentialRevision(id: Long): String? =
+        readList("bots").firstOrNull { it.optLong("id") == id }?.optString("credential_revision")
+
+    @Synchronized fun currentBot(id: Long, revision: String): JSONObject? =
+        readList("bots").firstOrNull { revision.isNotBlank() && it.optLong("id") == id &&
+            it.optString("credential_revision") == revision }?.also(::unlock)
+
+    private fun unlock(bot: JSONObject) {
         // Callers may use a plaintext token in memory, but never receive the encrypted box to save back.
         val box = bot.optString("token_box")
         bot.remove("token"); bot.remove("token_box")
@@ -70,11 +117,13 @@ class Store internal constructor(
 
     @Synchronized fun saveBot(me: JSONObject, token: String): JSONObject {
         val botId = me.getLong("id")
+        val previous = credentialRevision(botId)
         val fresh = JSONObject().put("id", botId).put("username", me.optString("username"))
             .put("name", me.optString("first_name")).put("credential_revision", UUID.randomUUID().toString())
         val records = readList("bots").filter { it.optLong("id") != botId } + JSONObject(fresh.toString()).put(
             "token_box", tokenCipher.encrypt(botId, token))
         check(prefs.edit().putString("bots", JSONArray(records).toString()).commit()) { "לא ניתן לשמור את הבוט" }
+        previous?.let { runCatching { retryLedger.forget(it) } }
         return fresh.put("token", token)
     }
 
@@ -82,6 +131,12 @@ class Store internal constructor(
         readList("bots").any { it.optLong("id") == botId && it.optString("credential_revision") == revision }
 
     fun isCurrent(bot: JSONObject) = isCurrentCredential(bot.optLong("id"), bot.optString("credential_revision"))
+
+    @Synchronized internal fun requireUploadChat(botId: Long, scope: SendScope) {
+        if (!isCurrentCredential(botId, scope.credential)) throw ApiException("חיבור הבוט השתנה")
+        if (chats(botId).none { it.optLong("id") == scope.chat && !it.optBoolean("bot_blocked") })
+            throw ApiException("השיחה הוסרה או שהבוט חסום")
+    }
 
     @Synchronized fun hideChat(bot: JSONObject, chatId: Long) {
         if (!isCurrent(bot)) return
@@ -100,22 +155,53 @@ class Store internal constructor(
 
     fun historyDays(botId: Long) = prefs.getInt("history_$botId", 0)
 
+    internal fun receivedAt() = clock().wall / 1000
+
     private fun retained(list: List<JSONObject>, days: Int): List<JSONObject> {
-        val bounded = list.takeLast(500)
-        if (days == 0) return bounded
-        val now = clock().wall / 1000
+        val ordered = orderedHistory(list)
+        if (days == 0) return ordered.takeLast(500)
+        val now = receivedAt()
         val cutoff = now - days * 86400L
-        return bounded.filter { message ->
-            // Legacy synthetic events can have no Telegram date. Start their age at opt-in.
-            val date = message.optLong("date").takeIf { it > 0 }
-                ?: message.optLong("saved_at").takeIf { it > 0 }
-                ?: now.also { message.put("saved_at", it) }
-            date > cutoff
-        }
+        return ordered.filter { message ->
+            // Start the retention age of undated legacy entries at opt-in, without
+            // manufacturing a Telegram date or moving them ahead of known messages.
+            val ageFrom = message.messageTime().takeIf { it > 0 }
+                ?: message.optLong("retention_start").takeIf { it > 0 }
+                ?: now.also { message.put("retention_start", it) }
+            ageFrom > cutoff
+        }.takeLast(500)
     }
 
     @Synchronized fun messages(botId: Long, chatId: Long): MutableList<JSONObject> =
         retained(readList("msgs_${botId}_$chatId"), historyDays(botId)).toMutableList()
+    // Owned only by the current chat list. Weak identity checks avoid both hashing
+    // the whole JSON string and retaining old histories after an edit or deletion.
+    internal class ChatPreview(
+        private val key: String, raw: String, private val days: Int,
+        private val readAt: Long, message: JSONObject
+    ) {
+        private val source = java.lang.ref.WeakReference(raw)
+        val date = message.optLong("date")
+        val thread = message.optLong("thread")
+        val outgoing = message.optBoolean("outgoing")
+        val text = message.optString("text").take(256).replace('\n', ' ')
+        private val timestamp = message.messageTime().takeIf { it > 0 } ?: message.optLong("retention_start")
+
+        fun validFor(currentKey: String, raw: String, policy: Int, now: Long) =
+            key == currentKey && source.get() === raw && days == policy &&
+                (days == 0 || (now >= readAt && timestamp > now - days * 86400L))
+    }
+
+    @Synchronized internal fun chatPreview(botId: Long, chatId: Long, previous: ChatPreview?): ChatPreview? {
+        val key = "msgs_${botId}_$chatId"
+        val raw = prefs.getString(key, null) ?: return null
+        val days = historyDays(botId)
+        val now = if (days == 0) 0L else clock().wall / 1000
+        if (previous != null && previous.validFor(key, raw, days, now)) return previous
+        val last = retained(decodeList(raw), days).lastOrNull() ?: return null
+        return ChatPreview(key, raw, days, now, last)
+    }
+
     @Synchronized fun saveMessages(botId: Long, chatId: Long, list: List<JSONObject>) =
         writeList("msgs_${botId}_$chatId", retained(list, historyDays(botId)))
 
@@ -141,9 +227,10 @@ class Store internal constructor(
                 val array = JSONArray(raw)
                 val messages = List(array.length()) { array.getJSONObject(it) }
                 val oldDays = historyDays(id)
+                val needsAge = days > 0 && messages.any { it.messageTime() == 0L && it.optLong("retention_start") <= 0L }
                 val kept = retained(retained(messages, oldDays), days)
                 if (kept.isEmpty()) edit.remove(key)
-                else if (kept.size != messages.size || days != historyDays(id))
+                else if (kept != messages || days != oldDays || needsAge)
                     edit.putString(key, JSONArray(kept).toString())
             }
         }
@@ -224,14 +311,17 @@ class Store internal constructor(
     }
 
     @Synchronized fun removeBot(botId: Long) {
+        val previous = credentialRevision(botId)
         val editor = clearCursor(botId).remove("history_$botId").putString("bots", JSONArray(readList("bots").filter { it.optLong("id") != botId }).toString())
         prefs.all.keys.filter { it == "chats_$botId" ||
             it.startsWith("msgs_${botId}_") || it.startsWith("joins_${botId}_") }.forEach { editor.remove(it) }
         check(editor.commit()) { "לא ניתן להסיר את הבוט" }
+        previous?.let { runCatching { retryLedger.forget(it) } }
     }
 
-    private fun readList(key: String): MutableList<JSONObject> {
-        val raw = prefs.getString(key, "[]") ?: "[]"
+    private fun readList(key: String) = decodeList(prefs.getString(key, "[]") ?: "[]")
+
+    private fun decodeList(raw: String): MutableList<JSONObject> {
         val arr = try { JSONArray(raw) } catch (_: Exception) { JSONArray() }
         return MutableList(arr.length()) { arr.optJSONObject(it) ?: JSONObject() }
     }

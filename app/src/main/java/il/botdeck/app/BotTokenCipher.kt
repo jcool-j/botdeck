@@ -15,8 +15,11 @@ internal interface BotTokenCipher {
 }
 
 /** AndroidKeyStore retains the AES key; preferences contain only versioned ciphertext. */
-internal class GcmBotTokenCipher(private val key: () -> SecretKey = ::androidTokenKey) : BotTokenCipher {
-    private fun aad(botId: Long) = "BotDeck bot token v1:$botId".toByteArray(Charsets.UTF_8)
+internal class GcmBotTokenCipher(
+    private val domain: String = "BotDeck bot token v1",
+    private val key: () -> SecretKey = { androidKey(TOKEN_KEY_ALIAS) }
+) : BotTokenCipher {
+    private fun aad(botId: Long) = "$domain:$botId".toByteArray(Charsets.UTF_8)
 
     override fun encrypt(botId: Long, token: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -44,13 +47,19 @@ internal class GcmBotTokenCipher(private val key: () -> SecretKey = ::androidTok
 
 private const val TOKEN_KEY_ALIAS = "il.botdeck.app.bot-tokens.v1"
 private val tokenKeyLock = Any()
-private fun androidTokenKey(): SecretKey = synchronized(tokenKeyLock) {
+internal fun retryCipher(binding: String) =
+    GcmBotTokenCipher("BotDeck manual send v1:$binding") { androidKey("il.botdeck.app.manual-send.v1") }
+
+internal fun scheduleCipher(binding: String) =
+    GcmBotTokenCipher("BotDeck schedule v1:$binding") { androidKey("il.botdeck.app.schedules.v1") }
+
+private fun androidKey(alias: String): SecretKey = synchronized(tokenKeyLock) {
     val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-    if (store.containsAlias(TOKEN_KEY_ALIAS)) {
-        return@synchronized store.getKey(TOKEN_KEY_ALIAS, null) as SecretKey
+    if (store.containsAlias(alias)) {
+        return@synchronized store.getKey(alias, null) as SecretKey
     }
     val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-    generator.init(KeyGenParameterSpec.Builder(TOKEN_KEY_ALIAS,
+    generator.init(KeyGenParameterSpec.Builder(alias,
         KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
         .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
         .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)

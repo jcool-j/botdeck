@@ -38,17 +38,67 @@ internal fun checkDownloadSize(size: Long) {
     if (size > MAX_DOWNLOAD) throw ApiException("הקובץ גדול מ־20 מגה־בייט")
 }
 
-internal fun copyDownload(input: InputStream, output: OutputStream, expected: Long) {
+/** One user request, including metadata. Disconnect off the UI thread and
+ * check the cancellation flag even if a transport ignores disconnect(). */
+internal class DownloadControl(private val report: (Long, Long) -> Unit = { _, _ -> }) {
+    @Volatile var cancelled = false
+        private set
+    @Volatile private var connection: java.net.HttpURLConnection? = null
+    @Volatile private var partial: File? = null
+
+    fun checkActive() {
+        if (cancelled) throw java.util.concurrent.CancellationException()
+    }
+
+    fun watch(conn: java.net.HttpURLConnection?) {
+        connection = conn
+        if (conn != null) checkActive()
+    }
+
+    fun track(file: File?) {
+        partial = file
+        if (file != null) checkActive()
+    }
+
+    fun progress(bytes: Long, expected: Long) {
+        checkActive()
+        report(bytes, expected)
+    }
+
+    fun cancel() {
+        if (cancelled) return
+        cancelled = true
+        val conn = connection
+        val file = partial
+        if (conn != null || file != null) kotlin.concurrent.thread(name = "BotDeck cancel download") {
+            file?.delete()
+            runCatching { conn?.disconnect() }
+        }
+    }
+}
+
+internal fun copyDownload(input: InputStream, output: OutputStream, expected: Long,
+                          control: DownloadControl = DownloadControl()) {
+    checkDownloadSize(expected)
+    var last = 0L
     val bytes = ByteArray(32 * 1024)
     var total = 0L
     while (true) {
+        control.checkActive()
         val count = input.read(bytes)
+        control.checkActive()
         if (count < 0) break
         total += count
         checkDownloadSize(total)
+        if (expected > 0 && total > expected) throw ApiException("גודל הקובץ אינו תואם")
         output.write(bytes, 0, count)
+        if (last == 0L || total - last >= 256 * 1024) {
+            control.progress(total, expected)
+            last = total
+        }
     }
     if (total == 0L || expected > 0 && expected != total) throw ApiException("הקובץ לא התקבל במלואו")
+    if (last != total) control.progress(total, expected)
 }
 
 /** Private, random names only. No URLs or server filenames are passed to another app. */
@@ -63,7 +113,8 @@ internal class MediaCache(private val directory: File) {
         }
     }
 
-    fun fetch(botId: Long, api: TelegramApi, media: JSONObject): File {
+    fun fetch(botId: Long, api: TelegramApi, media: JSONObject, control: DownloadControl = DownloadControl()): File {
+        control.checkActive()
         val file = synchronized(this) {
             if (busy) throw ApiException("הורדה אחרת כבר מתבצעת")
             directory.mkdirs()
@@ -73,12 +124,15 @@ internal class MediaCache(private val directory: File) {
             File.createTempFile("${botId}_bd", ".bin", directory).also { busy = true }
         }
         try {
-            file.outputStream().use { api.download(media, it) }
+            control.track(file)
+            file.outputStream().use { api.download(media, it, control) }
+            control.checkActive()
             return file
         } catch (e: Exception) {
             file.delete()
             throw e
         } finally {
+            control.track(null)
             synchronized(this) { busy = false }
         }
     }
