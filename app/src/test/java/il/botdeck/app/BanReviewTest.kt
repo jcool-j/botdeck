@@ -34,6 +34,22 @@ class BanReviewTest {
         return reviewBan(api, 7, -100, id, release)
     }
 
+    @Test fun warningsDistinguishBasicGroupsSupergroupsChannelsAndRelease() {
+        for (type in listOf("supergroup", "channel")) {
+            group.put("type", type)
+            user.put("status", "member")
+            assertTrue(inspect().summary().contains("תמחק גם את הודעות המשתמש"))
+            user.put("status", "kicked")
+            val release = inspect(true).summary()
+            assertTrue(release.contains("להצטרף מחדש"))
+            assertTrue(release.contains("לא יחזור באופן אוטומטי"))
+            assertFalse(release.contains("תמחק"))
+        }
+        group.put("type", "group")
+        user.put("status", "member")
+        assertFalse(inspect().summary().contains("תמחק"))
+    }
+
     @Test fun invalidIdentityOrUncertainRightStopsReview() {
         assertThrows(ApiException::class.java) { inspect(id = 7) }
         admin.put("can_restrict_members", "true")

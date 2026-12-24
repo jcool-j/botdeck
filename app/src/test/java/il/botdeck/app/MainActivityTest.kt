@@ -39,6 +39,8 @@ internal class OfflineApp : BotDeckApp() {
     var protectChat = false
     val downloads = AtomicInteger()
     var moderation = false
+    @Volatile var panelMember: JSONObject? = null
+    @Volatile var panelChat: JSONObject? = null
     @Volatile var restrictRight = true
     @Volatile var memberId = 42L
     @Volatile var memberStatus = "member"
@@ -113,7 +115,8 @@ internal class OfflineApp : BotDeckApp() {
                         releaseAccess.await(10, TimeUnit.SECONDS)
                     }
                     if (offline) throw java.io.IOException("private")
-                    if (JSONObject(body.toString("UTF-8")).optLong("chat_id") == -100L)
+                    if (panelChat != null) JSONObject().put("ok", true).put("result", panelChat).toString()
+                    else if (JSONObject(body.toString("UTF-8")).optLong("chat_id") == -100L)
                         """{"ok":true,"result":{"id":-100,"title":"פורום","type":"supergroup","is_forum":true}}"""
                     else """{"ok":true,"result":{"id":22,"type":"private","has_protected_content":$protectChat}}"""
                 }
@@ -123,15 +126,21 @@ internal class OfflineApp : BotDeckApp() {
                     """{"ok":true,"result":[{"status":"administrator","user":{"id":80,"first_name":"מנהל","username":"TeamAdmin"}},
                         {"status":"administrator","is_anonymous":true,"user":{"id":81,"first_name":"מוסתר"}}]}"""
                 }
-                "getChatMember" -> if (denyMembership) """{"ok":true,"result":{"status":"left","user":{"id":7}}}"""
-                else if (!moderation) """{"ok":true,"result":{"status":"member","user":{"id":7}}}"""
+                "getChatMember" -> if (panelMember != null) {
+                    check(JSONObject(body.toString("UTF-8")).getLong("user_id") == 7L)
+                    JSONObject().put("ok", true).put("result", panelMember).toString()
+                } else if (denyMembership) """{"ok":true,"result":{"status":"left","user":{"id":7,"is_bot":true}}}"""
+                else if (!moderation) {
+                    val uid = JSONObject(body.toString("UTF-8")).getLong("user_id")
+                    """{"ok":true,"result":{"status":"member","user":{"id":$uid,"is_bot":true}}}"""
+                }
                 else if (JSONObject(body.toString("UTF-8")).getLong("user_id") == 7L)
                     """{"ok":true,"result":{"status":"administrator","can_restrict_members":$restrictRight,"user":{"id":7,"is_bot":true,"first_name":"Fixture"}}}"""
                 else {
                     memberChecks.incrementAndGet()
                     """{"ok":true,"result":{"status":"$memberStatus","user":{"id":$memberId,"is_bot":false,"first_name":"דנה"}}}"""
                 }
-                "banChatMember", "unbanChatMember" -> {
+                "banChatMember", "unbanChatMember", "unpinAllChatMessages" -> {
                     moderationWrites.add(target.path.substringAfterLast('/') to JSONObject(body.toString("UTF-8")))
                     """{"ok":true,"result":true}"""
                 }

@@ -793,6 +793,140 @@ class FeaturesTest {
         save(22, 20, JSONObject("""{"id":7,"first_name":"Fixture","is_bot":true}"""), "לעריכה", true)
     }
 
+    private fun selfMember(status: String) = JSONObject().put("status", status)
+        .put("user", JSONObject().put("id", 7).put("is_bot", true))
+
+    private fun openManagementMenu(name: String = "פורום") {
+        click("Fixture")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
+        control("אפשרויות עבור $name").performClick()
+        await { dialog()?.isShowing == true }
+    }
+
+    private fun permissionLine(prefix: String) = dialog().window!!.decorView.tree()
+        .any { it.contentDescription?.startsWith(prefix) == true }
+
+    @Test @Config(qualifiers = "en-rUS-w320dp-h480dp-night")
+    fun manualPermissionsSheetRefreshesWithoutRetainingStaleRightsOnFailure() = runScreen(::mentionForum, {
+        app.panelMember = selfMember("administrator").put("can_restrict_members", true)
+        openManagementMenu()
+        choose("הרשאות הבוט")
+        val sheet = dialog()
+        assertEquals(View.LAYOUT_DIRECTION_RTL, sheet.window!!.decorView.layoutDirection)
+        val refresh = sheet.getButton(AlertDialog.BUTTON_POSITIVE)
+        assertEquals("רענון", refresh.text.toString())
+        assertEquals("סגור", sheet.getButton(AlertDialog.BUTTON_NEGATIVE).text.toString())
+        assertTrue(refresh.minimumHeight >= 48 * refresh.resources.displayMetrics.density)
+        assertTrue(sheet.window!!.decorView.tree().any { it is ScrollView })
+        assertEquals(View.ACCESSIBILITY_LIVE_REGION_POLITE,
+            mediaLabel("מצב הבוט · מנהל")!!.accessibilityLiveRegion)
+        assertTrue(mediaLabel("בוט:")!!.text.contains("פורום"))
+        assertNotNull(mediaLabel("הרשאות הניהול חלות על כל הקבוצה"))
+        assertTrue(permissionLine("חסימת משתמש · זמין"))
+        assertTrue(permissionLine("קידום והסרה מניהול · חסום"))
+        assertTrue(permissionLine("הצמדה והסרת הצמדות · חסום"))
+        assertEquals(1, app.accesses.get())
+        app.panelMember = selfMember("member")
+        refresh.performClick()
+        await { mediaLabel("מצב הבוט · חבר") != null }
+        assertTrue(permissionLine("חסימת משתמש · חסום · נדרש תפקיד מנהל"))
+        app.offline = true
+        refresh.performClick()
+        await { mediaLabel("מצב הבוט · לא ידוע") != null }
+        assertNotNull(mediaLabel("לא ניתן לאמת את ההרשאות"))
+        assertFalse(permissionLine("חסימת משתמש"))
+        app.offline = false
+        app.panelMember = selfMember("creator")
+        refresh.performClick()
+        await { mediaLabel("מצב הבוט · בעלים") != null }
+        assertTrue(permissionLine("השתקה ואיפוס הגבלות · זמין"))
+        assertTrue(permissionLine("עזיבת הצ׳אט · חסום"))
+        assertEquals(4, app.accesses.get())
+        assertEquals(0, app.adminLoads.get())
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun channelPanelDistinguishesPostingEditingAndRestrictions() = runScreen({ bot ->
+        val channel = JSONObject("""{"id":-200,"type":"channel","title":"חדשות"}""")
+        app.panelChat = channel
+        app.updates.rememberChat(bot, channel)
+    }, {
+        app.panelMember = selfMember("administrator").put("can_post_messages", true)
+        openManagementMenu("חדשות")
+        choose("הרשאות הבוט")
+        assertTrue(permissionLine("פרסום בערוץ · זמין"))
+        assertTrue(permissionLine("הצמדה והסרת הצמדות · חסום · נדרשת הרשאה לעריכת הודעות בערוץ"))
+        app.panelMember = selfMember("administrator").put("can_edit_messages", true).put("can_restrict_members", true)
+        dialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { permissionLine("הצמדה והסרת הצמדות · זמין") }
+        assertTrue(permissionLine("פרסום בערוץ · חסום"))
+        assertTrue(permissionLine("שחרור חסימה · זמין"))
+        assertTrue(permissionLine("השתקה ואיפוס הגבלות · חסום · זמין רק בקבוצת־על"))
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun ambiguousOrMismatchedSelfNeverUnlocksControls() = runScreen(::mentionForum, {
+        app.panelMember = selfMember("administrator").put("can_restrict_members", "true")
+        openManagementMenu()
+        val menu = dialog().listView
+        assertFalse((0 until menu.count).any { menu.getItemAtPosition(it).toString().startsWith("חסום משתמש") })
+        choose("הרשאות הבוט")
+        assertNotNull(mediaLabel("מצב הבוט · לא ידוע"))
+        val refresh = dialog().getButton(AlertDialog.BUTTON_POSITIVE)
+        for (bad in listOf(selfMember("future"), selfMember("creator").put("user",
+                JSONObject().put("id", 8).put("is_bot", true)))) {
+            app.panelMember = bad
+            refresh.performClick()
+            await { refresh.isEnabled }
+            assertNotNull(mediaLabel("מצב הבוט · לא ידוע"))
+            assertFalse(permissionLine("קידום והסרה מניהול"))
+        }
+        app.panelMember = selfMember("creator")
+        app.panelChat = JSONObject("""{"id":-101,"type":"supergroup","title":"אחר"}""")
+        refresh.performClick()
+        await { refresh.isEnabled }
+        assertNotNull(mediaLabel("מצב הבוט · לא ידוע"))
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun changingTopicInvalidatesAnOpenPermissionsLookup() = runScreen(::mentionForum, {
+        openMentionForum()
+        control("פעולות צ'אט").performClick()
+        await { dialog()?.isShowing == true }
+        choose("הרשאות הבוט")
+        val sheet = dialog()
+        app.holdAccess = true
+        sheet.getButton(AlertDialog.BUTTON_POSITIVE).apply { performClick(); performClick() }
+        await { app.accessStarted.count == 0L }
+        click("בחירת נושא")
+        choose("נושא ‎#10")
+        app.releaseAccess.countDown()
+        await { !sheet.isShowing }
+        assertTrue(label("ראשון").isShown)
+        assertTrue(app.moderationWrites.isEmpty())
+    })
+
+    @Test fun revocationAfterOpeningManagementMenuBlocksUnpinBeforeWrite() = runScreen(::mentionForum, {
+        app.panelMember = selfMember("administrator").put("can_pin_messages", true)
+        openManagementMenu()
+        choose("הסר את כל ההצמדות")
+        app.panelMember = selfMember("administrator").put("can_pin_messages", false)
+        choose("כן, הסר")
+        await { ShadowToast.getTextOfLatestToast()?.contains("אין הרשאה") == true }
+        assertTrue(app.moderationWrites.isEmpty())
+        assertEquals(2, app.accesses.get())
+    })
+
+    @Test fun unbanWarningAndOnlyIfBannedArePreserved() = runScreen(::mentionForum, {
+        val review = reviewMember(true)
+        review.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        await { app.moderationWrites.isNotEmpty() }
+        val (method, params) = app.moderationWrites.single()
+        assertEquals("unbanChatMember", method)
+        assertTrue(params.getBoolean("only_if_banned"))
+        assertFalse(params.has("message_thread_id"))
+    })
+
     private fun reviewMember(release: Boolean = false): AlertDialog {
         app.moderation = true
         if (release) app.memberStatus = "kicked"
@@ -807,6 +941,7 @@ class FeaturesTest {
         await { mediaLabel(if (release) "שחרור חסימה" else "חסימת משתמש") != null }
         val review = dialog()
         val summary = mediaLabel("בוט:")!!
+        assertTrue(summary.text.contains(if (release) "לא יחזור באופן אוטומטי" else "תמחק גם את הודעות המשתמש"))
         assertEquals(View.LAYOUT_DIRECTION_RTL, review.window!!.decorView.layoutDirection)
         for (value in listOf("Fixture", "7", "פורום", "-100", "דנה", "42")) assertTrue(summary.text.contains(value))
         assertTrue(app.moderationWrites.isEmpty())

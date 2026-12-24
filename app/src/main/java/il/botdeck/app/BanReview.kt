@@ -2,6 +2,12 @@ package il.botdeck.app
 
 import org.json.JSONObject
 
+// Keep untrusted names on a single line, isolated from the independently rendered IDs.
+internal fun managementIdentity(label: String, name: String, id: Long): String {
+    val clean = name.replace(Regex("[\\p{Cc}\\p{Zl}\\p{Zp}\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]"), " ")
+    return "$label: \u2068$clean\u2069\nמזהה: \u2066$id\u2069"
+}
+
 /** Transient values for one explicitly entered ID. Neither the user nor the lookup is stored. */
 internal data class BanReview(
     val botId: Long, val chatId: Long, val userId: Long, val release: Boolean,
@@ -10,14 +16,15 @@ internal data class BanReview(
 ) {
     val action get() = if (release) "שחרור חסימה" else "חסימת משתמש"
     fun summary(): String {
-        // Keep untrusted names on a single line, isolated from the independently rendered IDs.
-        fun row(label: String, name: String, id: Long): String {
-            val clean = name.replace(Regex("[\\p{Cc}\\p{Zl}\\p{Zp}\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]"), " ")
-            return "$label: \u2068$clean\u2069\nמזהה: \u2066$id\u2069"
-        }
         val group = if (kind == ChatKind.CHANNEL) "ערוץ" else "קבוצה"
-        return listOf(row("בוט", botName, botId), row(group, chatName, chatId),
-            row("משתמש", userName, userId)).joinToString("\n\n")
+        val effect = when {
+            release -> "שחרור החסימה יאפשר למשתמש להצטרף מחדש. הוא לא יחזור באופן אוטומטי."
+            kind == ChatKind.SUPERGROUP || kind == ChatKind.CHANNEL ->
+                "החסימה תסיר את המשתמש ותמחק גם את הודעות המשתמש. שחרור החסימה לא ישחזר אותן."
+            else -> "המשתמש יוסר מהקבוצה."
+        }
+        return listOf(managementIdentity("בוט", botName, botId), managementIdentity(group, chatName, chatId),
+            managementIdentity("משתמש", userName, userId), effect).joinToString("\n\n")
     }
 }
 

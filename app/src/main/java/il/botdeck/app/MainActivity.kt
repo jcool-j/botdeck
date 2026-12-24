@@ -76,7 +76,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     private var chatSearch: ChatSearchPanel? = null
     private val accessByChat = mutableMapOf<Pair<Long, Long>, ChatAccess>() // UI thread only
     private fun accessKey(bot: JSONObject, chat: JSONObject) = bot.optLong("id") to chat.optLong("id")
-    private fun keysTrue(json: JSONObject) = json.keys().asSequence().filter { json.optBoolean(it) }.toSet()
+    private fun keysTrue(json: JSONObject) = json.keys().asSequence().filter { json.opt(it) == true }.toSet()
     private fun loadAccess(bot: JSONObject, chat: JSONObject, target: SendScope? = null): ChatAccess {
         val client = api(bot)
         val cid = chat.optLong("id")
@@ -88,19 +88,32 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             "private" -> ChatKind.PRIVATE; "group" -> ChatKind.GROUP; "supergroup" -> ChatKind.SUPERGROUP
             "channel" -> ChatKind.CHANNEL; else -> ChatKind.UNKNOWN
         }
-        val self = if (kind in setOf(ChatKind.PRIVATE, ChatKind.UNKNOWN)) JSONObject() else
-            client.callObj("getChatMember", JSONObject().put("chat_id", cid).put("user_id", bot.optLong("id")))
-        if (target != null && kind != ChatKind.PRIVATE && self.optJSONObject("user")?.optLong("id") != bot.optLong("id"))
-            throw ApiException("לא ניתן לאמת את הרשאות הבוט")
+        val managed = kind in setOf(ChatKind.GROUP, ChatKind.SUPERGROUP, ChatKind.CHANNEL)
+        fun JSONObject.matchesId(id: Long) = (opt("id") is Int || opt("id") is Long) && optLong("id") == id
+        if ((managed || cid < 0) && (!managed || !full.matchesId(cid) ||
+                full.optString("type") != chat.optString("type") ||
+                (full.has("is_direct_messages") && full.opt("is_direct_messages") !is Boolean)))
+            throw ApiException("לא ניתן לאמת את זהות הצ׳אט")
+        val self = if (!managed) JSONObject() else {
+            val botId = bot.getLong("id")
+            val member = client.callObj("getChatMember", JSONObject().put("chat_id", cid).put("user_id", botId))
+            val user = member.optJSONObject("user")
+            if (user == null || !user.matchesId(botId) || user.opt("is_bot") != true ||
+                member.keys().asSequence().any { it.startsWith("can_") && member.opt(it) !is Boolean } ||
+                (member.optString("status") == "restricted" && member.opt("is_member") !is Boolean))
+                throw ApiException("לא ניתן לאמת את הרשאות הבוט")
+            member
+        }
         val role = when (self.optString("status")) {
             "creator" -> BotRole.OWNER; "administrator" -> BotRole.ADMIN; "member" -> BotRole.MEMBER
-            "restricted" -> BotRole.RESTRICTED; "left", "kicked" -> BotRole.LEFT; else -> BotRole.UNKNOWN
+            "restricted" -> BotRole.RESTRICTED; "left" -> BotRole.LEFT; "kicked" -> BotRole.BANNED
+            else -> BotRole.UNKNOWN
         }
         val reactions = full.optJSONArray("available_reactions")?.let { values ->
             (0 until values.length()).mapNotNull { values.optJSONObject(it)?.optString("emoji") }.filter { it.isNotEmpty() }.toSet()
         }
         return ChatAccess(kind, role, keysTrue(self), full.optJSONObject("permissions")?.let { permissions ->
-                if (!permissions.has("can_react_to_messages") && permissions.optBoolean("can_send_messages"))
+                if (!permissions.has("can_react_to_messages") && permissions.opt("can_send_messages") == true)
                     keysTrue(permissions) + "can_react_to_messages" else keysTrue(permissions)
             },
             self.optBoolean("is_member"), chat.optBoolean("bot_blocked"), full.optBoolean("has_protected_content"),
@@ -108,7 +121,14 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
     }
     private fun accessNow(bot: JSONObject, chat: JSONObject): ChatAccess = loadAccess(bot,
         store.chats(bot.optLong("id")).firstOrNull { it.optLong("id") == chat.optLong("id") } ?: chat)
-    private fun requireOp(bot: JSONObject, chat: JSONObject, op: ChatOp): ChatAccess = accessNow(bot, chat).also {
+    private fun managementAccess(bot: JSONObject, chat: JSONObject): ChatAccess {
+        val cid = chat.getLong("id")
+        val current = store.chats(bot.getLong("id")).firstOrNull { it.optLong("id") == cid }
+        if (current == null || current.optString("type") != chat.optString("type"))
+            throw ApiException("הצ׳אט השתנה. יש לפתוח את הפעולה מחדש")
+        return loadAccess(bot, current)
+    }
+    private fun requireOp(bot: JSONObject, chat: JSONObject, op: ChatOp): ChatAccess = managementAccess(bot, chat).also {
         if (!it.allows(op)) throw ApiException("לבוט אין הרשאה לפעולה הזאת בצ'אט")
     }
     private fun requireSend(bot: JSONObject, chat: JSONObject, kind: SendKind): ChatAccess = accessNow(bot, chat).also {
@@ -145,6 +165,8 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             null
         }
     }
+    private var permissionSheet: AlertDialog? = null
+    private var permissionTarget: Pair<Long, Long>? = null
     @Volatile private var banRequest: Any? = null
     private var pendingUpload: Bundle? = null
     private var fileConfirmation: AlertDialog? = null
@@ -339,6 +361,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     override fun onDestroy() {
         activeInput = null
+        permissionSheet?.dismiss()
         closeMedia()
         fileConfirmation?.dismiss()
         fileConfirmation = null
@@ -405,7 +428,10 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         mediaSession?.target?.let {
             if (it.botId == botId && it.scope.chat == chatId && !it.available(store)) closeMedia()
         }
-        if (roleChanged) accessByChat.remove(botId to chatId)
+        if (roleChanged) {
+            accessByChat.remove(botId to chatId)
+            if (permissionTarget == (botId to chatId)) permissionSheet?.dismiss()
+        }
         val bot = currentBot?.takeIf { it.optLong("id") == botId } ?: return
         val chat = currentChat
         if (chat != null && chat.optLong("id") != chatId) return
@@ -501,6 +527,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
                        isChat: Boolean = false, subtitle: String? = null, avatarId: Long? = null,
                        onIdentity: (() -> Unit)? = null, dialogList: ListView? = null): LinearLayout {
         banRequest = null
+        permissionSheet?.dismiss()
         closeMedia()
         devicePanel?.dispose()
         devicePanel = null
@@ -773,7 +800,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             label == "קובץ" -> R.drawable.tg_msg_input_attach2
             label == "הוסף בוט" -> R.drawable.tg_outline_add_account
             label == "מידע על הבוט" -> R.drawable.tg_settings_account
-            label.startsWith("שרת עדכונים") -> R.drawable.tg_settings_privacy
+            label == "הרשאות הבוט" || label.startsWith("שרת עדכונים") -> R.drawable.tg_settings_privacy
             label.startsWith("שמירת היסטוריה") -> R.drawable.tg_settings_data
             label.startsWith("פקודות") -> R.drawable.tg_settings_chat
             else -> null
@@ -1007,6 +1034,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
 
     private fun openDeviceSearch(bot: JSONObject) {
         banRequest = null
+        permissionSheet?.dismiss()
         closeMedia()
         if (!store.isCurrent(bot)) { showBots(); return }
         val previous = deviceState?.takeIf { it.belongsTo(bot) }
@@ -2672,7 +2700,7 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
             }
             if (canDelete(access, m)) items.add("מחק" to {
                 menu("למחוק את ההודעה גם בטלגרם?", listOf("כן, מחק" to { bgTask {
-                    if (!canDelete(accessNow(bot, chat), m)) throw ApiException("אי אפשר למחוק את ההודעה")
+                    if (!canDelete(managementAccess(bot, chat), m)) throw ApiException("אי אפשר למחוק את ההודעה")
                     api(bot).callBool("deleteMessage", params())
                     store.deleteMessage(bot, cid, id)
                     post {
@@ -2753,12 +2781,112 @@ internal class MainActivity : Activity(), BotDeckApp.Listener {
         }
     }
 
+    // Opening the actions menu already performed a user-requested lookup. Never poll the sheet.
+    private fun showPermissions(bot: JSONObject, chat: JSONObject, initial: ChatAccess) {
+        val owner = draft
+        val target = accessKey(bot, chat)
+        val channel = chat.optString("type") == "channel"
+        val identities = managementIdentity("בוט", bot.optString("name"), target.first) + "\n\n" +
+            managementIdentity(if (channel) "ערוץ" else "קבוצה", chatTitle(chat), target.second)
+        val status = tv("", 17f, TEAL, true).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPaddingRelative(dp(4), dp(14), dp(4), dp(6))
+        }
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val body = form(tv(identities, 15f), status, rows)
+        val scroll = ScrollView(this).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            addView(body)
+        }
+        fun render(access: ChatAccess?) {
+            scroll.scrollTo(0, 0)
+            rows.removeAllViews()
+            if (access == null) {
+                status.text = "בודק את הרשאות הבוט…"
+                return
+            }
+            status.text = "מצב הבוט · " + access.roleLabel
+            if (access.role == BotRole.UNKNOWN || access.kind == ChatKind.UNKNOWN) {
+                rows.addView(tv("לא ניתן לאמת את ההרשאות. יש לבדוק את החיבור וללחוץ על רענון.", 15f, MUTED))
+                return
+            }
+            if (chat.isForum()) rows.addView(tv("הרשאות הניהול חלות על כל הקבוצה, בכל הנושאים.", 14f, MUTED))
+            if (access.role == BotRole.ADMIN && !access.directMessages) {
+                val rights = promotionRights(access.kind).filter { access.hasRight(it.first) }
+                rows.addView(tv("הרשאות ניהול שהתקבלו", 15f, TEAL, true))
+                rows.addView(tv(rights.joinToString(" · ") { it.second }.ifBlank { "לא דווחו הרשאות ניהול נתמכות" }, 15f))
+            }
+            rows.addView(tv("פעולות לפי הבדיקה האחרונה", 15f, TEAL, true).apply {
+                setPaddingRelative(dp(4), dp(16), dp(4), dp(6))
+            })
+            for (item in access.managementRows()) {
+                val line = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    contentDescription = item.label + " · " + item.status
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                    setPadding(0, dp(8), 0, dp(8))
+                    addView(tv(item.label, 16f, INK, true))
+                    addView(tv(item.status, 14f, if (item.available == true) TEAL else MUTED))
+                }
+                rows.addView(line)
+                rows.addView(View(this).apply { setBackgroundColor(LINE) }, LinearLayout.LayoutParams(-1, dp(1)))
+            }
+            rows.addView(tv("לפני ביצוע פעולה ההרשאות נבדקות שוב. טלגרם קובעת אם הפעולה מותרת.", 14f, MUTED))
+        }
+        permissionSheet?.dismiss()
+        val sheet = AlertDialog.Builder(this).setCustomTitle(menuTitle("הרשאות הבוט").apply {
+            leading(R.drawable.tg_settings_privacy, TEAL)
+        }).setView(scroll).setPositiveButton("רענון", null).setNegativeButton("סגור", null).create()
+        permissionSheet = sheet
+        permissionTarget = target
+        sheet.setOnDismissListener {
+            if (permissionSheet === sheet) {
+                permissionSheet = null
+                permissionTarget = null
+            }
+        }
+        render(initial)
+        sheet.present(sheet = true)
+        val refresh = sheet.getButton(AlertDialog.BUTTON_POSITIVE)
+        refresh.minimumHeight = dp(48)
+        sheet.getButton(AlertDialog.BUTTON_NEGATIVE).minimumHeight = dp(48)
+        refresh.setOnClickListener {
+            if (permissionSheet !== sheet || !refresh.isEnabled || !sheet.isShowing) return@setOnClickListener
+            if (owner !== draft || currentBot !== bot || !store.isCurrent(bot)) {
+                sheet.dismiss()
+                return@setOnClickListener
+            }
+            refresh.isEnabled = false
+            render(null)
+            thread {
+                val latest = try { managementAccess(bot, chat) } catch (_: Exception) { ChatAccess(ChatKind.UNKNOWN) }
+                post {
+                    if (permissionSheet !== sheet || !sheet.isShowing) return@post
+                    if (owner !== draft || currentBot !== bot || !store.isCurrent(bot)) {
+                        sheet.dismiss()
+                        return@post
+                    }
+                    render(latest)
+                    refresh.isEnabled = true
+                }
+            }
+        }
+    }
+
     private fun chatActions(bot: JSONObject, chat: JSONObject) = withAccess(bot, chat) { access ->
         val cid = chat.optLong("id")
         fun params() = JSONObject().put("chat_id", cid)
         val items = mutableListOf<Pair<String, () -> Unit>>("מידע" to { chatInfo(bot, chat) })
+        val owner = draft
+        if (chat.optString("type") in setOf("group", "supergroup", "channel")) {
+            items.add("הרשאות הבוט" to {
+                if (draft === owner && currentBot === bot && store.isCurrent(bot)) showPermissions(bot, chat, access)
+            })
+        }
         fun add(op: ChatOp, label: String, run: () -> Unit) {
-            if (access.allows(op)) items.add(label to run)
+            if (access.allows(op)) items.add(label to {
+                if (draft === owner && currentBot === bot && store.isCurrent(bot)) run()
+            })
         }
         fun setting(label: String, method: String, field: String) {
             val inp = input(label, multi = field == "description")
